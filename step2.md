@@ -7,7 +7,7 @@
 
       - [x] Выбрали Python для агента, `pytest` для тестов, Ruff для линтинга и GitHub Actions для CI.
 
-   2. [ ] Добавьте команды `make setup`, `make start`, `make test` и `make lint`.
+   2. [x] Добавьте команды `make setup`, `make start`, `make test` и `make lint`.
    3. [ ] Создайте `Dockerfile`. В образе должна быть среда Node 26 для готового приложения, даже если агент написан на Python.
    4. [ ] Опишите в `README` команду запуска workflow.
    5. [ ] Реализуйте HTTP- и JSON-интерфейс для автопроверки по `docs/contracts.md`. Адаптер должен вызывать тот же код, что и рабочая команда.
