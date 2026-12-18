@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!Makefile
+!pyproject.toml
+!uv.lock
+!incident_agent/
+!incident_agent/**
+!tests/
+!tests/**
+**/__pycache__/
