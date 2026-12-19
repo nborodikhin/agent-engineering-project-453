@@ -5,10 +5,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from incident_agent.workflow import run_workflow
+from incident_agent.workflow import investigate, publish_issue, run_workflow
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
-FLAT_OPERATIONS = ("ingest", "tools", "investigate", "publish_issue")
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -71,7 +70,11 @@ def check_operation(request):
             return {"error": "INVALID_INPUT"}
         return run_workflow(request["input"])
 
-    if operation in FLAT_OPERATIONS:
+    if operation == "investigate":
+        return investigate({key: value for key, value in request.items() if key != "operation"})
+    if operation == "publish_issue":
+        return publish_issue({key: value for key, value in request.items() if key != "operation"})
+    if operation in ("ingest", "tools"):
         return {"error": "NOT_IMPLEMENTED"}
     return {"error": "UNKNOWN_OPERATION"}
 

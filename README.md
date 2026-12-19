@@ -41,7 +41,65 @@ curl --fail http://127.0.0.1:8080/health
 HOST=127.0.0.1 PORT=8081 make start
 ```
 
-Сейчас сервис поддерживает проверку готовности. Запуск расследования по входному JSON будет добавлен вместе с обработкой событий.
+### Запуск расследования из CLI
+
+Скопируйте `examples/run-input.json` в `run-input.json` в корне проекта. Укажите событие из своего приложения, путь к локальной Git-копии в `repository.url`, SHA из `event.release` в `repository.ref` и параметры модели. Для расследования задайте `phase=investigate`.
+
+```bash
+uv run --no-sync python -m incident_agent run run-input.json
+```
+
+Агент читает событие и исходники через OpenAI Agents SDK. CLI возвращает журнал вызовов и черновик расследования. Проверка отчёта и публикация issue будут добавлены на следующих шагах. Файлы `run-input.json` и `incident-state.json` исключены из Git.
+
+### Проверка вызова инструмента в LM Studio
+
+Запустите сервер LM Studio и загрузите модель `google/gemma-4-e2b`. Если на сервере включена аутентификация, задайте токен LM Studio в переменной окружения `MODEL_API_KEY`. Запрос использует синтетические данные.
+
+```bash
+export LM_STUDIO_BASE_URL=http://127.0.0.1:1234/v1
+export LM_STUDIO_MODEL=google/gemma-4-e2b
+
+python3 - <<'PY'
+import json
+import os
+from urllib.request import ProxyHandler, Request, build_opener
+
+payload = {
+    "model": os.environ["LM_STUDIO_MODEL"],
+    "messages": [
+        {"role": "user", "content": "Call read_event now. This is a synthetic tool test."}
+    ],
+    "tools": [{
+        "type": "function",
+        "function": {
+            "name": "read_event",
+            "description": "Read a synthetic test event",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    }],
+    "tool_choice": "auto",
+    "temperature": 0,
+    "max_tokens": 512,
+}
+headers = {"Content-Type": "application/json"}
+if token := os.environ.get("MODEL_API_KEY"):
+    headers["Authorization"] = f"Bearer {token}"
+
+base_url = os.environ["LM_STUDIO_BASE_URL"].rstrip("/")
+request = Request(f"{base_url}/chat/completions", json.dumps(payload).encode(), headers)
+with build_opener(ProxyHandler({})).open(request, timeout=60) as response:
+    message = json.load(response)["choices"][0]["message"]
+
+names = [call["function"]["name"] for call in message.get("tool_calls") or []]
+if names != ["read_event"]:
+    raise SystemExit(f"Expected read_event, got {names}")
+print("OK: read_event")
+PY
+```
 
 ---
 

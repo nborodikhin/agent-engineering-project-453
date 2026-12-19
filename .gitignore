@@ -1,5 +1,6 @@
 .venv/
-.codex_tmp/
+/run-input.json
+/incident-state.json
 __pycache__/
 .pytest_cache/
 .ruff_cache/

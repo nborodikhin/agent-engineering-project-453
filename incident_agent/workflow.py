@@ -1,5 +1,8 @@
 from pathlib import PureWindowsPath
 
+from incident_agent.incidents import incident_key
+from incident_agent.investigation import investigate
+
 
 def run_workflow(workflow_input):
     if not isinstance(workflow_input, dict):
@@ -42,4 +45,58 @@ def run_workflow(workflow_input):
         if not isinstance(url, str) or not url.strip() or ref is None:
             return {"error": "INVALID_REPOSITORY"}
 
+    phase = workflow_input.get("phase", "repair")
+    if phase == "investigate":
+        return run_investigation_phase(workflow_input)
+    if phase not in ("repair", "ci"):
+        return {"error": "INVALID_PHASE"}
+    return {"error": "NOT_IMPLEMENTED"}
+
+
+def run_investigation_phase(workflow_input):
+    key = incident_key(workflow_input["event"])
+    if key is None:
+        return {"error": "INVALID_EVENT"}
+
+    investigation_input = {
+        field: workflow_input[field]
+        for field in ("repository", "event", "model", "config")
+        if field in workflow_input
+    }
+    investigation = investigate(investigation_input)
+    if "error" in investigation:
+        return investigation
+
+    result = {"incidentKey": key, "investigation": investigation, "stop": investigation["stop"]}
+    if result["stop"] != "COMPLETE":
+        return result
+
+    report = investigation.get("report")
+    if not isinstance(report, dict) or report.get("incidentKey") != key:
+        result["stop"] = "INVALID_REPORT"
+        return result
+
+    if workflow_input.get("dryRun"):
+        result["stop"] = "DRY_RUN"
+        return result
+
+    github = workflow_input.get("github")
+    if github is None:
+        result["stop"] = "INVESTIGATED"
+        return result
+
+    publication = publish_issue({
+        "github": github,
+        "incidentKey": key,
+        "report": report,
+        "evidence": investigation["evidence"],
+    })
+    if "error" in publication:
+        result["stop"] = publication["error"]
+    else:
+        result.update(stop="ISSUE_OPENED", publication=publication)
+    return result
+
+
+def publish_issue(publication_input):
     return {"error": "NOT_IMPLEMENTED"}

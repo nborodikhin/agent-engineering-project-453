@@ -1,0 +1,96 @@
+import json
+
+import httpx2
+import pytest
+from openai import AsyncOpenAI
+
+from incident_agent import investigation
+from incident_agent.investigation import FileRequest, read_file
+
+
+def test_read_file_returns_an_inclusive_range():
+    request = FileRequest.model_validate({"path": "src/server.ts", "from": 2, "to": 3})
+    assert read_file(request, lambda _: b"first\nsecond\nthird\nfourth\n") == {
+        "ok": True,
+        "data": {"path": "src/server.ts", "from": 2, "lines": ["second", "third"]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "code"),
+    [
+        ({"path": "src/../.env"}, "PATH_DENIED"),
+        ({"path": "/app/src/server.ts"}, "PATH_DENIED"),
+        ({"path": "src/.git/config"}, "PATH_DENIED"),
+        ({"path": "src/server.ts", "from": 1, "to": 81}, "LINE_LIMIT"),
+    ],
+)
+def test_read_file_rejects_invalid_requests_before_reading(arguments, code):
+    def unexpected_read(_):
+        pytest.fail("A rejected tool call read a file")
+
+    request = FileRequest.model_validate(arguments)
+    assert read_file(request, unexpected_read) == {"ok": False, "error": code}
+
+
+def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
+    tool_choices = iter([
+        ("read_event", {}),
+        ("read_file", {"path": "src/server.ts", "from": 2, "to": 2}),
+        None,
+    ])
+
+    def respond(request):
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        tools = {tool["function"]["name"]: tool["function"] for tool in body["tools"]}
+        assert tools.keys() == {"read_event", "read_file"}
+        assert tools["read_event"]["parameters"]["properties"] == {}
+        choice = next(tool_choices)
+        tool_results = [json.loads(item["content"]) for item in body["messages"] if item["role"] == "tool"]
+        if choice is None:
+            assert tool_results[-1]["data"]["lines"] == ["line two"]
+        elif choice[0] == "read_file":
+            assert tool_results[-1]["data"]["event_id"] == "event-1"
+        message = {"role": "assistant", "content": "Line two explains the error."}
+        finish_reason = "stop"
+        if choice is not None:
+            name, arguments = choice
+            finish_reason = "tool_calls"
+            message = {
+                "role": "assistant",
+                "tool_calls": [{
+                    "type": "function",
+                    "id": f"call_{name}",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }],
+            }
+        return httpx2.Response(200, json={
+            "id": "test-completion",
+            "created": 0,
+            "model": "test-model",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        })
+
+    def local_client(**options):
+        return AsyncOpenAI(**options, http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(respond),
+        ))
+
+    monkeypatch.setattr(investigation, "AsyncOpenAI", local_client)
+    event = {"event_id": "event-1", "release": "source-revision"}
+    result = investigation.investigate({
+        "event": event,
+        "repository": {"files": {"src/server.ts": "line one\nline two\n"}},
+        "model": {"provider": "compatible", "id": "test-model", "baseUrl": "http://localhost/v1"},
+    })
+
+    assert result["stop"] == "COMPLETE"
+    assert [item["name"] for item in result["trace"]] == ["read_event", "read_file"]
+    assert result["trace"][0]["result"] == {
+        "ok": True,
+        "data": event,
+        "evidence": [{"id": "event:event-1", "kind": "event", "value": event}],
+    }
+    assert result["trace"][1]["result"]["data"]["lines"] == ["line two"]
