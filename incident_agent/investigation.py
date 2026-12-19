@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 from collections.abc import Callable, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,11 +23,16 @@ from agents import (
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field, ValidationError
 
+from incident_agent.budget import (
+    BudgetExceeded,
+    InvestigationBudget,
+    InvestigationConfig,
+)
 from incident_agent.incidents import incident_key
 from incident_agent.reports import validate_report
+from incident_agent.scripted_model import SCRIPTED_REPLIES, ScriptedModel
 
 MAX_FILE_BYTES = 128_000
-MAX_TURNS = 8
 SOURCE_DIRECTORIES = {"src", "public", "tests"}
 SOURCE_FILES = {"README", "README.md", "Makefile", "package.json", "tsconfig.json"}
 GIT_FILE_ENTRIES = (b"100644 blob ", b"100755 blob ")
@@ -39,11 +45,11 @@ class FileRequest(BaseModel):
     last_line: int | None = Field(default=None, alias="to", ge=1)
 
 
-def git(directory, *args):
+def git(directory, *args, budget):
     return subprocess.check_output(
         ["git", "--literal-pathspecs", "-C", directory, *args],
         stderr=subprocess.DEVNULL,
-        timeout=10,
+        timeout=min(10, budget.time_left()),
     )
 
 
@@ -91,16 +97,22 @@ def list_files(source_paths: Callable[[], Iterable[str]]) -> dict:
     return {"ok": True, "data": paths}
 
 
-async def run_agent(event, read_source, source_paths, model_input, key):
+async def run_agent(event, read_source, source_paths, model_input, key, budget, scripted):
     trace = []
     evidence_by_id = {}
     validation_errors = []
+    mode = "mock" if scripted is not None else "live"
+    tool_limit_result = '{"ok":false,"error":"TOOL_BUDGET"}'
 
     def record(name, arguments, result):
+        output = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        if len(output.encode("utf-8")) > budget.config.outputBytes:
+            result = {"ok": False, "error": "OUTPUT_LIMIT: request a narrower range", "truncated": True}
+            output = json.dumps(result, separators=(",", ":"))
         trace.append({"name": name, "args": arguments, "result": result})
         if result["ok"]:
             evidence_by_id.update((item["id"], item) for item in result.get("evidence", ()))
-        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        return output
 
     def stage_result(stop, report=None, **details):
         return {
@@ -109,12 +121,18 @@ async def run_agent(event, read_source, source_paths, model_input, key):
             "validationErrors": validation_errors,
             "evidence": list(evidence_by_id.values()),
             "trace": trace,
+            "mode": mode,
+            "model": model_input.get("id", "scripted"),
+            "toolsHash": tools_hash,
+            **budget.summary(),
             **details,
         }
 
-    @function_tool
+    @function_tool(failure_error_function=None)
     def read_event(context: RunContextWrapper[dict]) -> str:
         """Read the selected Sentry event and its stack frames."""
+        if not budget.start_tool():
+            return tool_limit_result
         selected_event = context.context
         evidence = {
             "id": f"event:{selected_event['event_id']}",
@@ -127,12 +145,16 @@ async def run_agent(event, read_source, source_paths, model_input, key):
             "evidence": [evidence],
         })
 
-    @function_tool(name_override="list_files")
+    @function_tool(name_override="list_files", failure_error_function=None)
     def list_application_files() -> str:
         """List readable repository-relative application file paths."""
+        if not budget.start_tool():
+            return tool_limit_result
         return record("list_files", {}, list_files(source_paths))
 
     async def invoke_read_file(_context, arguments):
+        if not budget.start_tool():
+            return tool_limit_result
         try:
             request = FileRequest.model_validate_json(arguments)
         except ValidationError:
@@ -147,25 +169,15 @@ async def run_agent(event, read_source, source_paths, model_input, key):
         on_invoke_tool=invoke_read_file,
         strict_json_schema=False,
     )
-    provider = model_input["provider"]
-    if provider == "compatible":
-        base_url = model_input["baseUrl"].rstrip("/")
-        token_base_url = os.environ.get("MODEL_BASE_URL", LOCAL_MODEL_BASE_URL).rstrip("/")
-        token = os.environ.get("MODEL_API_KEY") if base_url == token_base_url else None
-        client_options = {
-            "base_url": base_url,
-            "api_key": token or "lm-studio",
-        }
-        model_type = OpenAIChatCompletionsModel
-    else:
-        client_options = {"base_url": "https://api.openai.com/v1"}
-        model_type = OpenAIResponsesModel
+    tools = [read_event, list_application_files, file_tool]
+    tool_schema = [(tool.name, tool.params_json_schema) for tool in tools]
+    tools_hash = hashlib.sha256(json.dumps(tool_schema, sort_keys=True).encode()).hexdigest()
 
     try:
-        async with AsyncOpenAI(**client_options, timeout=120, max_retries=0) as client:
+        async with asyncio.timeout(budget.time_left()), model_session(model_input, scripted, budget) as model:
             agent = Agent(
                 name="Incident investigator",
-                model=model_type(model=model_input["id"], openai_client=client),
+                model=model,
                 instructions=(
                     "Investigate the reported application error. Use read_event to see the event "
                     "and use read_file to independently inspect the relevant application source. "
@@ -178,18 +190,20 @@ async def run_agent(event, read_source, source_paths, model_input, key):
                     "Each hypothesis also needs a check. Make at least one fact cite the event. "
                     "Provide questions as a list of strings and action as a string. Optionally set "
                     "decision to repair or needs_context."
+                ) + (f"\n{budget.config.system}" if budget.config.system else ""),
+                tools=tools,
+                model_settings=ModelSettings(
+                    max_tokens=1024 if model_input["provider"] == "compatible" else None,
                 ),
-                tools=[read_event, list_application_files, file_tool],
-                model_settings=ModelSettings(max_tokens=1024 if provider == "compatible" else None),
             )
             prompt = f"Investigate the selected application event. Use this incidentKey: {key}."
-            run_config = RunConfig(tracing_disabled=True)
-            turns_left = MAX_TURNS
-            while turns_left > 0:
+            run_config = RunConfig(tracing_disabled=True, tool_not_found_behavior="return_error_to_model")
+            while budget.model_calls < budget.config.maxTurns:
                 result = await Runner.run(
-                    agent, prompt, context=event, max_turns=turns_left, run_config=run_config,
+                    agent, prompt, context=event, hooks=budget,
+                    max_turns=budget.config.maxTurns - budget.model_calls, run_config=run_config,
                 )
-                turns_left -= max(1, len(result.raw_responses))
+                budget.time_left()
                 output = result.final_output
                 if not output or not output.strip():
                     return stage_result("EMPTY_MODEL_REPLY")
@@ -206,11 +220,35 @@ async def run_agent(event, read_source, source_paths, model_input, key):
                     ),
                 })
     except MaxTurnsExceeded:
-        return stage_result("TURN_BUDGET")
+        return stage_result("TOOL_BUDGET" if budget.tool_limit_reached else "TURN_BUDGET")
+    except BudgetExceeded as error:
+        return stage_result(str(error))
+    except TimeoutError:
+        return stage_result("TIME_BUDGET")
     except APIError as error:
         return stage_result("MODEL_ERROR", modelError=type(error).__name__)
 
     return stage_result("TURN_BUDGET")
+
+
+@asynccontextmanager
+async def model_session(model_input, scripted, budget):
+    if scripted is not None:
+        yield scripted
+        return
+
+    if model_input["provider"] == "compatible":
+        base_url = model_input["baseUrl"].rstrip("/")
+        token_base_url = os.environ.get("MODEL_BASE_URL", LOCAL_MODEL_BASE_URL).rstrip("/")
+        token = os.environ.get("MODEL_API_KEY") if base_url == token_base_url else None
+        options = {"base_url": base_url, "api_key": token or "lm-studio"}
+        model_type = OpenAIChatCompletionsModel
+    else:
+        options = {"base_url": "https://api.openai.com/v1"}
+        model_type = OpenAIResponsesModel
+
+    async with AsyncOpenAI(**options, timeout=budget.time_left(), max_retries=0) as client:
+        yield model_type(model=model_input["id"], openai_client=client)
 
 
 def investigate(investigation_input):
@@ -227,12 +265,31 @@ def investigate(investigation_input):
     if key is None:
         return {"error": "INVALID_EVENT"}
 
+    try:
+        config = InvestigationConfig.model_validate(investigation_input.get("config", {}))
+    except ValidationError:
+        return {"error": "INVALID_CONFIG"}
+    budget = InvestigationBudget(config)
+
     model = investigation_input.get("model")
-    if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"].strip():
+    if not isinstance(model, dict):
         return {"error": "INVALID_MODEL"}
-    if model.get("provider") not in ("compatible", "openai"):
+    provider = model.get("provider")
+    if provider not in ("compatible", "openai", "scripted"):
         return {"error": "UNSUPPORTED_MODEL_PROVIDER"}
-    if model["provider"] == "compatible":
+    scripted = None
+    if provider == "scripted":
+        try:
+            replies = SCRIPTED_REPLIES.validate_python(model.get("replies"))
+        except ValidationError:
+            return {"error": "INVALID_MODEL"}
+        if not replies:
+            return {"error": "INVALID_MODEL"}
+        scripted = ScriptedModel(replies)
+    elif not isinstance(model.get("id"), str) or not model["id"].strip():
+        return {"error": "INVALID_MODEL"}
+
+    if provider == "compatible":
         base_url = model.get("baseUrl")
         if not isinstance(base_url, str):
             return {"error": "INVALID_MODEL"}
@@ -242,7 +299,7 @@ def investigate(investigation_input):
             return {"error": "INVALID_MODEL"}
         if address.scheme not in ("http", "https") or not address.hostname or address.username:
             return {"error": "INVALID_MODEL"}
-    if model["provider"] == "openai" and not os.environ.get("OPENAI_API_KEY"):
+    if provider == "openai" and not os.environ.get("OPENAI_API_KEY"):
         return {"error": "MODEL_API_KEY_REQUIRED"}
 
     if "files" in repository:
@@ -264,7 +321,11 @@ def investigate(investigation_input):
         if not isinstance(location, str) or not isinstance(ref, str) or not Path(location).is_dir():
             return {"error": "LOCAL_SOURCE_REQUIRED"}
         try:
-            revision = git(location, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+            revision = git(location, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", budget=budget)
+        except BudgetExceeded:
+            return {"stop": "TIME_BUDGET", "trace": []}
+        except subprocess.TimeoutExpired:
+            return {"stop": "TIME_BUDGET", "trace": []}
         except (OSError, subprocess.SubprocessError):
             return {"error": "SOURCE_UNAVAILABLE"}
         revision = revision.decode("ascii").strip()
@@ -272,16 +333,16 @@ def investigate(investigation_input):
             return {"stop": "SOURCE_REF_MISMATCH", "trace": []}
 
         def read_source(path):
-            entry = git(location, "ls-tree", "-z", revision, "--", path)
+            entry = git(location, "ls-tree", "-z", revision, "--", path, budget=budget)
             if not entry.startswith(GIT_FILE_ENTRIES):
                 raise KeyError(path)
             name = f"{revision}:{path}"
-            if int(git(location, "cat-file", "-s", name)) > MAX_FILE_BYTES:
+            if int(git(location, "cat-file", "-s", name, budget=budget)) > MAX_FILE_BYTES:
                 raise OverflowError
-            return git(location, "cat-file", "blob", name)
+            return git(location, "cat-file", "blob", name, budget=budget)
 
         def source_paths():
-            listing = git(location, "ls-tree", "-rz", "--full-tree", revision)
+            listing = git(location, "ls-tree", "-rz", "--full-tree", revision, budget=budget)
             for entry in listing.split(b"\0"):
                 if entry.startswith(GIT_FILE_ENTRIES):
                     try:
@@ -289,4 +350,7 @@ def investigate(investigation_input):
                     except UnicodeDecodeError:
                         continue
 
-    return asyncio.run(run_agent(event, read_source, source_paths, model, key))
+    result = asyncio.run(run_agent(event, read_source, source_paths, model, key, budget, scripted))
+    if "files" not in repository:
+        result["baseSha"] = revision
+    return result

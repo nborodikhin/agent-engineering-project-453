@@ -1,8 +1,15 @@
 from pathlib import PureWindowsPath
+from time import monotonic
 
 from incident_agent.incidents import incident_key
 from incident_agent.investigation import investigate
 from incident_agent.publication import publish_issue
+from incident_agent.run_state import (
+    save_state,
+    state_identity,
+    state_matches,
+    state_path,
+)
 
 
 def run_workflow(workflow_input):
@@ -55,10 +62,39 @@ def run_workflow(workflow_input):
 
 
 def run_investigation_phase(workflow_input):
+    started = monotonic()
     key = incident_key(workflow_input["event"])
     if key is None:
         return {"error": "INVALID_EVENT"}
 
+    state = None
+    if "statePath" in workflow_input:
+        value = workflow_input["statePath"]
+        if not isinstance(value, str) or not value.strip():
+            return {"error": "INVALID_STATE_PATH"}
+        try:
+            state = state_path(value)
+        except (ValueError, OSError, RuntimeError):
+            return {"error": "INVALID_STATE_PATH"}
+        identity = state_identity(workflow_input, key)
+        try:
+            if not state_matches(state, identity):
+                return {"stop": "STATE_INPUT_MISMATCH"}
+        except OSError:
+            return {"stop": "STATE_READ_FAILED"}
+
+    result = investigate_and_publish(workflow_input, key)
+    if "mode" in result or state is not None:
+        result["durationMs"] = round((monotonic() - started) * 1000)
+    if state is not None and not workflow_input.get("dryRun"):
+        try:
+            save_state(state, identity, result)
+        except (OSError, ValueError):
+            result["stop"] = "STATE_WRITE_FAILED"
+    return result
+
+
+def investigate_and_publish(workflow_input, key):
     investigation_input = {
         field: workflow_input[field]
         for field in ("repository", "event", "model", "config")
@@ -69,6 +105,11 @@ def run_investigation_phase(workflow_input):
         return investigation
 
     result = {"incidentKey": key, "investigation": investigation, "stop": investigation["stop"]}
+    result.update({
+        field: investigation[field]
+        for field in ("mode", "model", "baseSha", "toolsHash")
+        if field in investigation
+    })
     if result["stop"] != "COMPLETE":
         return result
 

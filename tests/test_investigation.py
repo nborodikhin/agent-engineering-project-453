@@ -149,6 +149,7 @@ def test_sdk_runs_requested_tools_and_retries_with_known_evidence(monkeypatch):
     })
 
     assert result["stop"] == "COMPLETE"
+    assert result["mode"] == "live"
     assert result["validationErrors"] == ["UNKNOWN_EVIDENCE"]
     assert [item["name"] for item in result["trace"]] == ["read_event", "list_files", "read_file"]
     assert result["trace"][0]["result"] == {
