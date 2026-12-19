@@ -22,9 +22,11 @@ class Report(BaseModel):
     decision: Literal["repair", "needs_context"] = "repair"
 
 
-def validate_report(output: str, key: str, event_id: str, evidence: dict) -> tuple[Report | None, str | None]:
+def validate_report(
+    output: str | dict, key: str, event_id: str | None, evidence: dict,
+) -> tuple[Report | None, str | None]:
     try:
-        report = Report.model_validate_json(output)
+        report = Report.model_validate_json(output) if isinstance(output, str) else Report.model_validate(output)
     except ValidationError:
         return None, "INVALID_REPORT"
 
@@ -35,7 +37,10 @@ def validate_report(output: str, key: str, event_id: str, evidence: dict) -> tup
         if not claim.claim.strip() or not claim.refs or any(ref not in evidence for ref in claim.refs):
             return None, "UNKNOWN_EVIDENCE"
 
-    if not any(f"event:{event_id}" in fact.refs for fact in report.facts):
+    event_refs = {f"event:{event_id}"} if event_id is not None else {
+        ref for ref, item in evidence.items() if item["kind"] == "event" and ref.startswith("event:")
+    }
+    if not any(event_refs.intersection(fact.refs) for fact in report.facts):
         return None, "EVENT_EVIDENCE_REQUIRED"
     if not any(item["kind"] == "source" for item in evidence.values()):
         return None, "SOURCE_EVIDENCE_REQUIRED"

@@ -429,6 +429,7 @@ name = "incident-agent"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "httpx2" },
     { name = "openai" },
     { name = "openai-agents" },
     { name = "pydantic" },
@@ -436,13 +437,13 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx2" },
     { name = "pytest" },
     { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx2", specifier = ">=2.18.1" },
     { name = "openai", specifier = "==3.57.0" },
     { name = "openai-agents", specifier = "==0.25.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
@@ -450,7 +451,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx2", specifier = ">=2.18.1" },
     { name = "pytest" },
     { name = "ruff" },
 ]

@@ -2,6 +2,7 @@ from pathlib import PureWindowsPath
 
 from incident_agent.incidents import incident_key
 from incident_agent.investigation import investigate
+from incident_agent.publication import publish_issue
 
 
 def run_workflow(workflow_input):
@@ -96,7 +97,3 @@ def run_investigation_phase(workflow_input):
     else:
         result.update(stop="ISSUE_OPENED", publication=publication)
     return result
-
-
-def publish_issue(publication_input):
-    return {"error": "NOT_IMPLEMENTED"}
