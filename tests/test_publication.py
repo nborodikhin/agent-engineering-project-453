@@ -99,3 +99,12 @@ def test_invalid_report_and_protected_repository_do_not_contact_github(publicati
     publication_input["github"]["repository"] = "Hexlet-Components/Incident-Lab"
     assert publish_issue(publication_input) == {"error": "GITHUB_TARGET_DENIED"}
     assert requests == []
+
+
+def test_issue_displays_needs_context_decision(publication_input, github_stub, monkeypatch):
+    _, issues, _, _ = github_stub
+    publication_input["report"]["decision"] = "needs_context"
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+
+    assert publish_issue(publication_input)["issueNumber"] == 8
+    assert "## Решение\nНужен дополнительный контекст" in issues[0]["body"]

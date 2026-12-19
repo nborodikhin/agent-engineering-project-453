@@ -22,7 +22,12 @@ def issue_body(report: Report, evidence: dict, repository: str, marker: str) -> 
         anchor = event_anchors.get(ref)
         return f"[`{ref}`](#{anchor})" if anchor else f"`{ref}`"
 
-    lines = [marker, "", "## Факты"]
+    decision = (
+        "Нужен дополнительный контекст"
+        if report.decision == "needs_context"
+        else "Можно готовить исправление"
+    )
+    lines = [marker, "", "## Решение", decision, "", "## Факты"]
     for fact in report.facts:
         refs = ", ".join(map(format_ref, fact.refs))
         lines.append(f"- {fact.claim} ({refs})")
