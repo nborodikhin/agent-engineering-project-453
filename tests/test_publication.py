@@ -83,7 +83,8 @@ def test_publishes_and_reuses_issue(publication_input, github_stub, monkeypatch,
     assert publish_issue(publication_input) == expected
     assert len(issues) == 1
     assert issues[0]["body"].startswith("<!-- incident-key: test-incident -->\n")
-    assert "`event:event-1`" in issues[0]["body"]
+    assert "[`event:event-1`](#event-evidence-1)" in issues[0]["body"]
+    assert '<a name="event-evidence-1"></a>' in issues[0]["body"]
     assert f"https://github.com/example/incident-lab/blob/{'a' * 40}/src/search.ts#L2-L3" in issues[0]["body"]
     assert [method for method, _, _ in requests].count("POST") == 1
     assert all(path == "/api/v3/repos/example/incident-lab/issues" and token is None

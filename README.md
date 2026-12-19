@@ -69,6 +69,8 @@ uv run --no-sync python -m incident_agent ingest examples/events.jsonl
 
 Запустите сервер LM Studio и загрузите модель `google/gemma-4-e2b`. Если на сервере включена аутентификация, задайте токен LM Studio в переменной окружения `MODEL_API_KEY`. Запрос использует синтетические данные.
 
+Чтобы отключить режим рассуждений у совместимой модели, задайте `model.reasoningEffort` со значением `none`.
+
 ```bash
 export LM_STUDIO_BASE_URL=http://127.0.0.1:1234/v1
 export LM_STUDIO_MODEL=google/gemma-4-e2b

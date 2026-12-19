@@ -78,6 +78,7 @@ def test_sdk_runs_requested_tools_and_retries_with_known_evidence(monkeypatch):
     def respond(request):
         assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
+        assert body["reasoning_effort"] == "none"
         tools = {tool["function"]["name"]: tool["function"] for tool in body["tools"]}
         assert tools.keys() == {"read_event", "list_files", "read_file"}
         assert tools["read_event"]["parameters"]["properties"] == {}
@@ -86,6 +87,7 @@ def test_sdk_runs_requested_tools_and_retries_with_known_evidence(monkeypatch):
         tool_results = [json.loads(item["content"]) for item in body["messages"] if item["role"] == "tool"]
         if choice is not None and choice[0] == "list_files":
             assert tool_results[-1]["data"]["event_id"] == "event-1"
+            assert tool_results[-1]["evidence"] == [{"id": "event:event-1", "kind": "event"}]
         if choice is not None and choice[0] == "read_file":
             assert tool_results[-1] == {"ok": True, "data": ["README.md", "src/server.ts"]}
 
@@ -145,7 +147,10 @@ def test_sdk_runs_requested_tools_and_retries_with_known_evidence(monkeypatch):
             "src/.env": "excluded",
             "README.md": "Application README",
         }},
-        "model": {"provider": "compatible", "id": "test-model", "baseUrl": "http://localhost/v1"},
+        "model": {
+            "provider": "compatible", "id": "test-model",
+            "baseUrl": "http://localhost/v1", "reasoningEffort": "none",
+        },
     })
 
     assert result["stop"] == "COMPLETE"

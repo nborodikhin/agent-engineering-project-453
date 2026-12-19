@@ -12,15 +12,25 @@ COMMIT_SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
 def issue_body(report: Report, evidence: dict, repository: str, marker: str) -> str:
+    event_anchors = {
+        item["id"]: f"event-evidence-{number}"
+        for number, item in enumerate(evidence.values(), start=1)
+        if item["kind"] == "event"
+    }
+
+    def format_ref(ref):
+        anchor = event_anchors.get(ref)
+        return f"[`{ref}`](#{anchor})" if anchor else f"`{ref}`"
+
     lines = [marker, "", "## Факты"]
     for fact in report.facts:
-        refs = ", ".join(f"`{ref}`" for ref in fact.refs)
+        refs = ", ".join(map(format_ref, fact.refs))
         lines.append(f"- {fact.claim} ({refs})")
 
     if report.hypotheses:
         lines.extend(["", "## Гипотезы"])
         for hypothesis in report.hypotheses:
-            refs = ", ".join(f"`{ref}`" for ref in hypothesis.refs)
+            refs = ", ".join(map(format_ref, hypothesis.refs))
             lines.append(f"- {hypothesis.claim} ({refs})")
             lines.append(f"  Проверка — {hypothesis.check}")
     if report.questions:
@@ -30,7 +40,8 @@ def issue_body(report: Report, evidence: dict, repository: str, marker: str) -> 
     release = None
     for item in evidence.values():
         if item["kind"] == "event":
-            lines.append(f"- Событие `{item['id']}`")
+            anchor = event_anchors[item["id"]]
+            lines.append(f'- <a name="{anchor}"></a>Событие `{item["id"]}`')
             value = item.get("value")
             if isinstance(value, dict) and isinstance(value.get("release"), str):
                 release = value["release"]
