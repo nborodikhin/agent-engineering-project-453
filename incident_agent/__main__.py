@@ -5,6 +5,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from incident_agent.incidents import ingest_events
 from incident_agent.workflow import investigate, publish_issue, run_workflow
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
@@ -74,7 +75,9 @@ def check_operation(request):
         return investigate({key: value for key, value in request.items() if key != "operation"})
     if operation == "publish_issue":
         return publish_issue({key: value for key, value in request.items() if key != "operation"})
-    if operation in ("ingest", "tools"):
+    if operation == "ingest":
+        return ingest_events(request)
+    if operation == "tools":
         return {"error": "NOT_IMPLEMENTED"}
     return {"error": "UNKNOWN_OPERATION"}
 
@@ -84,7 +87,24 @@ def main():
     commands = parser.add_subparsers(dest="command")
     run_command = commands.add_parser("run", help="read an investigation input JSON file")
     run_command.add_argument("input", type=Path)
+    ingest_command = commands.add_parser("ingest", help="group Sentry events from a JSONL file")
+    ingest_command.add_argument("input", type=Path)
+    ingest_command.add_argument("--run-id")
+    ingest_command.add_argument("--release")
     args = parser.parse_args()
+    if args.command == "ingest":
+        try:
+            events = args.input.read_text(encoding="utf-8")
+        except (OSError, ValueError) as error:
+            parser.error(f"could not read event JSONL: {error}")
+        filters = {
+            field: value for field, value in (("runId", args.run_id), ("release", args.release))
+            if value is not None
+        }
+        result = ingest_events({"events": events, "filters": filters})
+        print(json.dumps(result))
+        return int("error" in result)
+
     if args.command == "run":
         try:
             workflow_input = json.loads(args.input.read_text(encoding="utf-8"))

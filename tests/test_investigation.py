@@ -52,9 +52,10 @@ def test_read_file_rejects_invalid_requests_before_reading(arguments, code):
     assert read_file(request, unexpected_read) == {"ok": False, "error": code}
 
 
-def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
+def test_sdk_runs_requested_tools_and_retries_with_known_evidence(monkeypatch):
     tool_choices = iter([
         ("read_event", {}),
+        ("list_files", {}),
         ("read_file", {"path": "src/server.ts", "from": 2, "to": 2}),
         None,
         None,
@@ -78,12 +79,15 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
         assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         tools = {tool["function"]["name"]: tool["function"] for tool in body["tools"]}
-        assert tools.keys() == {"read_event", "read_file"}
+        assert tools.keys() == {"read_event", "list_files", "read_file"}
         assert tools["read_event"]["parameters"]["properties"] == {}
+        assert tools["list_files"]["parameters"]["properties"] == {}
         choice = next(tool_choices)
         tool_results = [json.loads(item["content"]) for item in body["messages"] if item["role"] == "tool"]
-        if choice is not None and choice[0] == "read_file":
+        if choice is not None and choice[0] == "list_files":
             assert tool_results[-1]["data"]["event_id"] == "event-1"
+        if choice is not None and choice[0] == "read_file":
+            assert tool_results[-1] == {"ok": True, "data": ["README.md", "src/server.ts"]}
 
         if choice is not None:
             name, arguments = choice
@@ -135,17 +139,22 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
     monkeypatch.setattr(investigation, "AsyncOpenAI", local_client)
     result = investigation.investigate({
         "event": event,
-        "repository": {"files": {"src/server.ts": "line one\nline two\n"}},
+        "repository": {"files": {
+            "src/server.ts": "line one\nline two\n",
+            ".github/workflows/check.yml": "workflow",
+            "src/.env": "excluded",
+            "README.md": "Application README",
+        }},
         "model": {"provider": "compatible", "id": "test-model", "baseUrl": "http://localhost/v1"},
     })
 
     assert result["stop"] == "COMPLETE"
     assert result["validationErrors"] == ["UNKNOWN_EVIDENCE"]
-    assert [item["name"] for item in result["trace"]] == ["read_event", "read_file"]
+    assert [item["name"] for item in result["trace"]] == ["read_event", "list_files", "read_file"]
     assert result["trace"][0]["result"] == {
         "ok": True,
         "data": event,
         "evidence": [{"id": "event:event-1", "kind": "event", "value": event}],
     }
-    assert result["trace"][1]["result"]["data"]["lines"] == ["line two"]
+    assert result["trace"][2]["result"]["data"]["lines"] == ["line two"]
     assert result["report"]["facts"][0]["refs"] == [item["id"] for item in result["evidence"]]
