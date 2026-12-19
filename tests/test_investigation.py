@@ -1,19 +1,38 @@
 import json
+from hashlib import sha256
 
 import httpx2
 import pytest
 from openai import AsyncOpenAI
 
 from incident_agent import investigation
+from incident_agent.incidents import incident_key
 from incident_agent.investigation import FileRequest, read_file
 
 
 def test_read_file_returns_an_inclusive_range():
     request = FileRequest.model_validate({"path": "src/server.ts", "from": 2, "to": 3})
-    assert read_file(request, lambda _: b"first\nsecond\nthird\nfourth\n") == {
+    content = b"first\nsecond\nthird\nfourth\n"
+    data = {"path": "src/server.ts", "from": 2, "lines": ["second", "third"]}
+    assert read_file(request, lambda _: content) == {
         "ok": True,
-        "data": {"path": "src/server.ts", "from": 2, "lines": ["second", "third"]},
+        "data": data,
+        "evidence": [{
+            "id": f"source:src/server.ts:2-3:{sha256(content).hexdigest()}",
+            "kind": "source",
+            "value": data,
+        }],
     }
+
+
+def test_source_evidence_uses_requested_range_and_distinguishes_file_versions():
+    request = FileRequest(path="src/server.ts")
+    first_id = read_file(request, lambda _: b"same\nline two")["evidence"][0]["id"]
+    second_id = read_file(request, lambda _: b"same\nchanged")["evidence"][0]["id"]
+
+    assert first_id.startswith("source:src/server.ts:1-80:")
+    assert first_id != second_id
+    assert first_id == read_file(request, lambda _: b"same\nline two")["evidence"][0]["id"]
 
 
 @pytest.mark.parametrize(
@@ -38,7 +57,22 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
         ("read_event", {}),
         ("read_file", {"path": "src/server.ts", "from": 2, "to": 2}),
         None,
+        None,
     ])
+    event = {
+        "event_id": "event-1",
+        "release": "source-revision",
+        "tags": {"route": "/api/search"},
+        "exception": {"values": [{
+            "type": "TypeError",
+            "stacktrace": {"frames": [{
+                "filename": "/app/src/server.ts",
+                "function": "search",
+                "in_app": True,
+            }]},
+        }]},
+    }
+    key = incident_key(event)
 
     def respond(request):
         assert request.url.path == "/v1/chat/completions"
@@ -48,12 +82,9 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
         assert tools["read_event"]["parameters"]["properties"] == {}
         choice = next(tool_choices)
         tool_results = [json.loads(item["content"]) for item in body["messages"] if item["role"] == "tool"]
-        if choice is None:
-            assert tool_results[-1]["data"]["lines"] == ["line two"]
-        elif choice[0] == "read_file":
+        if choice is not None and choice[0] == "read_file":
             assert tool_results[-1]["data"]["event_id"] == "event-1"
-        message = {"role": "assistant", "content": "Line two explains the error."}
-        finish_reason = "stop"
+
         if choice is not None:
             name, arguments = choice
             finish_reason = "tool_calls"
@@ -65,6 +96,29 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }],
             }
+        else:
+            assert tool_results[-1]["data"]["lines"] == ["line two"]
+            source_ref = tool_results[-1]["evidence"][0]["id"]
+            retry = body["messages"][-1]["content"]
+            if isinstance(retry, list):
+                retry = retry[0]["text"]
+            if "Report rejected:" in retry:
+                assert "UNKNOWN_EVIDENCE" in retry
+                assert source_ref in retry and "event:event-1" in retry
+            else:
+                source_ref = "invented-source"
+            message = {
+                "role": "assistant",
+                "content": json.dumps({
+                    "incidentKey": key,
+                    "title": "Search error",
+                    "facts": [{"claim": "Line two explains the error.", "refs": ["event:event-1", source_ref]}],
+                    "hypotheses": [],
+                    "questions": [],
+                    "action": "Check line two.",
+                }),
+            }
+            finish_reason = "stop"
         return httpx2.Response(200, json={
             "id": "test-completion",
             "created": 0,
@@ -79,7 +133,6 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
         ))
 
     monkeypatch.setattr(investigation, "AsyncOpenAI", local_client)
-    event = {"event_id": "event-1", "release": "source-revision"}
     result = investigation.investigate({
         "event": event,
         "repository": {"files": {"src/server.ts": "line one\nline two\n"}},
@@ -87,6 +140,7 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
     })
 
     assert result["stop"] == "COMPLETE"
+    assert result["validationErrors"] == ["UNKNOWN_EVIDENCE"]
     assert [item["name"] for item in result["trace"]] == ["read_event", "read_file"]
     assert result["trace"][0]["result"] == {
         "ok": True,
@@ -94,3 +148,4 @@ def test_sdk_runs_both_tools_requested_by_the_model(monkeypatch):
         "evidence": [{"id": "event:event-1", "kind": "event", "value": event}],
     }
     assert result["trace"][1]["result"]["data"]["lines"] == ["line two"]
+    assert result["report"]["facts"][0]["refs"] == [item["id"] for item in result["evidence"]]

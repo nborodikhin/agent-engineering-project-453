@@ -49,7 +49,7 @@ HOST=127.0.0.1 PORT=8081 make start
 uv run --no-sync python -m incident_agent run run-input.json
 ```
 
-Агент читает событие и исходники через OpenAI Agents SDK. CLI возвращает журнал вызовов и черновик расследования. Проверка отчёта и публикация issue будут добавлены на следующих шагах. Файлы `run-input.json` и `incident-state.json` исключены из Git.
+Агент читает событие и исходники через OpenAI Agents SDK. CLI возвращает журнал вызовов, полученные свидетельства и отчёт, если его ссылки прошли проверку. Публикация issue будет добавлена на следующем шаге. Файлы `run-input.json` и `incident-state.json` исключены из Git.
 
 ### Проверка вызова инструмента в LM Studio
 
