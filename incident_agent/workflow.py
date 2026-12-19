@@ -86,9 +86,15 @@ def run_investigation_phase(workflow_input):
     result = investigate_and_publish(workflow_input, key)
     if "mode" in result or state is not None:
         result["durationMs"] = round((monotonic() - started) * 1000)
-    if state is not None and not workflow_input.get("dryRun"):
+    if state is not None:
         try:
-            save_state(state, identity, result)
+            save_state(
+                state,
+                identity,
+                result,
+                stage=workflow_input.get("phase", "repair"),
+                dry_run=bool(workflow_input.get("dryRun")),
+            )
         except (OSError, ValueError):
             result["stop"] = "STATE_WRITE_FAILED"
     return result

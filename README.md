@@ -53,7 +53,7 @@ uv run --no-sync python -m incident_agent run run-input.json
 
 Чтобы создать issue, задайте `github.repository` в формате `OWNER/REPO` и передайте `GITHUB_TOKEN` с правом записи в Issues через окружение. Повторный запуск использует issue с тем же ключом инцидента. Для проверки без записи задайте `dryRun: true`. Для подставного GitHub укажите его адрес в `github.apiBase`, и токен не будет передан этому серверу.
 
-Поля `config.maxTurns`, `config.maxModelCalls`, `config.maxToolCalls`, `config.timeoutMs` и `config.outputBytes` задают лимиты расследования. При заданном `statePath` агент сохраняет итоговый статус и журнал вызовов в JSON. При `dryRun: true` существующий файл состояния сохраняется.
+Поля `config.maxTurns`, `config.maxModelCalls`, `config.maxToolCalls`, `config.timeoutMs` и `config.outputBytes` задают лимиты расследования. При заданном `statePath` агент сохраняет статус, отчёт, журнал и ссылки в JSON. При `dryRun: true` workflow сохраняет локальный отчёт без записи в GitHub; уже сохранённые внешние ссылки остаются в файле состояния.
 
 Для тестов задайте `model.provider=scripted` и массив `model.replies`. Ответ с `calls` запускает настоящие инструменты через SDK Runner, а ответ с `report` проходит обычную проверку отчёта. Результат такого прогона содержит `mode=mock`. Вызовы LM Studio или OpenAI дают `mode=live`.
 
