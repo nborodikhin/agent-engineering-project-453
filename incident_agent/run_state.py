@@ -85,7 +85,8 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
         **{field: investigation[field] for field in ("calls", "turns", "inputTokens", "outputTokens", "costUsd")
            if field in investigation},
         **{field: result[field] for field in ("mode", "baseSha", "durationMs") if field in result},
-        **{field: result[field] for field in ("baselineChecks", "regression", "changedTests", "workspacePath")
+        **{field: result[field] for field in ("baselineChecks", "regression", "checks", "verification",
+                                               "failureLog", "changedTests", "workspacePath")
            if field in result},
     }
     report = investigation.get("report")

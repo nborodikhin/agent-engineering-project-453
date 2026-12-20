@@ -5,7 +5,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from incident_agent.investigation import MAX_FILE_BYTES, can_read_source_path
@@ -27,7 +31,7 @@ class WorkspaceError(Exception):
         self.detail = detail[:2000]
 
 
-def _run(argv, cwd, *, timeout=30, env=None):
+def _run(argv, cwd, *, timeout=30, env=None, stdin_data=None):
     temporary_paths = []
     if env:
         for name in ("TMPDIR", "TMP", "TEMP"):
@@ -38,12 +42,13 @@ def _run(argv, cwd, *, timeout=30, env=None):
                     temporary_paths.append(path)
     try:
         process = subprocess.Popen(
-            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            argv, cwd=cwd, env=env,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
             text=True, errors="replace",
         )
         try:
-            output, _ = process.communicate(timeout=timeout)
+            output, _ = process.communicate(input=stdin_data, timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGTERM)
             try:
@@ -178,6 +183,131 @@ def run_app_checks(workspace, env, timeout=DEFAULT_TIMEOUT):
     return {"ok": True, "data": {"passed": code == 0, "output": "\n".join(outputs)[-MAX_OUTPUT:]}}
 
 
+def verify_app(workspace, env, route, timeout=DEFAULT_TIMEOUT):
+    """Run fixed control and route-specific requests against a fresh app process."""
+    if route not in {"/api/search", "/api/cart", "/api/orders"}:
+        return {"passed": False, "targetPassed": False, "controlsPassed": False,
+                "errors": 0, "successes": 0, "checks": [], "error": "UNSUPPORTED_ROUTE"}
+    data_dir = workspace / ".verification-data"
+    shutil.rmtree(data_dir, ignore_errors=True)
+    data_dir.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    run_id = "incident-independent-check"
+    process_env = {**env, "HOST": "127.0.0.1", "PORT": str(port), "DATA_DIR": str(data_dir),
+                   "RELEASE": "candidate", "RUN_ID": run_id}
+    process = subprocess.Popen(["node", "src/server.ts"], cwd=workspace, env=process_env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    checks = []
+
+    def request(name, method, path, body=None, predicate=lambda _: True):
+        payload = None if body is None else json.dumps(body).encode()
+        request_obj = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", data=payload, method=method,
+            headers={"x-run-id": run_id, "content-type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request_obj, timeout=2) as response:
+                status = response.status
+                value = json.loads(response.read().decode())
+            passed = 200 <= status < 300 and predicate(value)
+            detail = ""
+        except urllib.error.HTTPError as error:
+            status = error.code
+            try:
+                value = json.loads(error.read().decode())
+            except (OSError, ValueError):
+                value = None
+            passed, detail = False, str(error)[:500]
+        except (OSError, ValueError, urllib.error.URLError) as error:
+            status, value, passed, detail = 0, None, False, str(error)[:500]
+        check = {"name": name, "status": status, "passed": bool(passed)}
+        if value is not None:
+            check["actual"] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:1200]
+        if detail:
+            check["detail"] = detail
+        checks.append(check)
+        return value
+
+    deadline = time.monotonic() + min(timeout, 15)
+    try:
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.3):
+                    break
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.05)
+        else:
+            raise WorkspaceError("APP_START_TIMEOUT")
+        if process.poll() is not None:
+            output = process.stdout.read(4000).decode("utf-8", errors="replace") if process.stdout else ""
+            raise WorkspaceError("APP_START_FAILED", output)
+
+        catalog = request("control:catalog", "GET", "/api/products",
+                          predicate=lambda data: isinstance(data, dict) and isinstance(data.get("products"), list)
+                          and len(data["products"]) == 3)
+        products = catalog.get("products", []) if isinstance(catalog, dict) else []
+        if products:
+            first = products[0]
+            request("control:cart", "GET", "/api/cart", predicate=lambda data:
+                    isinstance(data, dict) and data.get("total") == first.get("price")
+                    and isinstance(data.get("lines"), list) and len(data["lines"]) == 1)
+            request("control:coupon", "POST", "/api/orders",
+                    {"items": [{"productId": first.get("id"), "quantity": 1}], "coupon": "WELCOME"},
+                    predicate=lambda data: isinstance(data, dict) and data.get("total") == round(first.get("price", 0) * .9)
+                    and type(data.get("id")) is int)
+        else:
+            checks.extend({"name": name, "status": 0, "passed": False} for name in
+                          ("control:cart", "control:coupon"))
+        if route == "/api/search":
+            for index, term in enumerate(("Книга", "бЛоКнОт", "not-a-product-739")):
+                code, url = _run(["node", "--input-type=module", "-e",
+                    "import { searchUrl } from './public/api.js'; let s=''; for await (const c of process.stdin) s+=c; console.log(searchUrl(JSON.parse(s)));"],
+                    workspace, timeout=5, env=process_env, stdin_data=json.dumps(term))
+                expected = [item.get("id") for item in products
+                            if term.casefold() in str(item.get("name", "")).casefold()]
+                path = url.strip().split("\n")[-1] if code == 0 else "/__client_url_failed__"
+                request(f"target:search:{index}", "GET", path,
+                        predicate=lambda data, ids=expected: isinstance(data, dict)
+                        and [item.get("id") for item in data.get("products", [])] == ids)
+        elif route == "/api/cart":
+            for index in range(3):
+                request(f"target:cart:{index}", "GET", "/api/cart?saved=1", predicate=lambda data:
+                        isinstance(data, dict) and bool(products) and data.get("total") == products[0].get("price")
+                        and isinstance(data.get("lines"), list) and len(data["lines"]) == 1
+                        and data["lines"][0].get("productId") == products[0].get("id"))
+        else:
+            for quantity in range(1, 4):
+                request(f"target:order:{quantity}", "POST", "/api/orders",
+                        {"items": [{"productId": products[0].get("id") if products else None,
+                                    "quantity": quantity}]}, predicate=lambda data, n=quantity:
+                        isinstance(data, dict) and bool(products)
+                        and data.get("total") == products[0].get("price") * n
+                        and type(data.get("id")) is int)
+    except WorkspaceError as error:
+        checks.append({"name": "server", "status": 0, "passed": False, "detail": error.code})
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        shutil.rmtree(data_dir, ignore_errors=True)
+    controls = [item for item in checks if item["name"].startswith("control:")]
+    targets = [item for item in checks if item["name"].startswith("target:")]
+    controls_passed = len(controls) == 3 and all(item["passed"] for item in controls)
+    target_passed = len(targets) == 3 and all(item["passed"] for item in targets)
+    return {"passed": controls_passed and target_passed, "targetPassed": target_passed,
+            "controlsPassed": controls_passed, "errors": sum(not x["passed"] for x in targets),
+            "successes": sum(x["passed"] for x in targets), "checks": checks}
+
+
 def run_baseline_regression(workspace, base_sha, test_paths, env, timeout=DEFAULT_TIMEOUT):
     if not test_paths:
         return {"failedOnBase": False, "failedTests": 0, "runtimeErrors": 0, "output": ""}
@@ -213,8 +343,16 @@ def run_baseline_regression(workspace, base_sha, test_paths, env, timeout=DEFAUL
                 import_error |= any(marker in messages for marker in IMPORT_ERRORS)
         runtime_errors = int(data.get("numRuntimeErrorTestSuites", 0) or 0) + int(import_error)
         failed_on_base = code != 0 and bool(failed) and runtime_errors == 0
+        report_failures = []
+        for suite in data.get("testResults", []):
+            for assertion in suite.get("assertionResults", []):
+                if assertion.get("status") == "failed":
+                    report_failures.extend(assertion.get("failureMessages", []))
+            report_failures.extend(suite.get("failureMessages", []))
+        details = "\n".join(report_failures)
+        combined = output + ("\n" if output and details else "") + details
         return {"failedOnBase": failed_on_base, "failedTests": len(failed),
-                "runtimeErrors": runtime_errors, "output": output[-MAX_OUTPUT:]}
+                "runtimeErrors": runtime_errors, "output": combined[-MAX_OUTPUT:]}
     finally:
         for tree in ("src", "public"):
             current = workspace / tree

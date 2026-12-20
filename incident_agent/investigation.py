@@ -193,7 +193,7 @@ async def run_agent(event, read_source, source_paths, model_input, key, budget, 
     )
     tools = [read_event, list_application_files, file_tool]
     if workspace is not None:
-        from incident_agent.app_workspace import run_app_checks, safe_write
+        from incident_agent.app_workspace import run_app_checks, safe_write, verify_app
 
         @function_tool(name_override="write_file", failure_error_function=None)
         def write_application_file(path: str, content: str) -> str:
@@ -205,13 +205,23 @@ async def run_agent(event, read_source, source_paths, model_input, key, budget, 
 
         @function_tool(name_override="run_checks", failure_error_function=None)
         def run_application_checks() -> str:
-            """Run the fixed application test and lint commands in the isolated checkout."""
+            """Run the fixed application test and lint commands; failures are returned for repair."""
             if not budget.start_tool():
                 return tool_limit_result
             result = run_app_checks(workspace, app_env, timeout=min(120, budget.time_left()))
             return record("run_checks", {}, result)
 
-        tools.extend([write_application_file, run_application_checks])
+        @function_tool(name_override="verify_app", failure_error_function=None)
+        def verify_application() -> str:
+            """Run independent fixed user scenarios and control requests against a clean app instance."""
+            if not budget.start_tool():
+                return tool_limit_result
+            result = verify_app(workspace, app_env, event.get("tags", {}).get("route"),
+                                timeout=min(120, budget.time_left()))
+            evidence = {"id": f"verification:{event['event_id']}", "kind": "verification", "value": result}
+            return record("verify_app", {}, {"ok": True, "data": result, "evidence": [evidence]})
+
+        tools.extend([write_application_file, run_application_checks, verify_application])
     tool_schema = [(tool.name, tool.params_json_schema) for tool in tools]
     tools_hash = hashlib.sha256(json.dumps(tool_schema, sort_keys=True).encode()).hexdigest()
 
@@ -229,7 +239,9 @@ async def run_agent(event, read_source, source_paths, model_input, key, budget, 
                      "the code you read and make the test fail on the baseline for that behavior. "
                      "Do not repeat successful tool calls. Do not use incident-name patches. Do not modify "
                      "existing tests, Git, CI, telemetry, or files outside allowed tools. Run run_checks "
-                     "after writing. At the end, briefly state what test and checks you completed; do not "
+                     "and verify_app after writing. If either fails, use its output to revise the candidate "
+                     "through write_file, then rerun both tools. At the end, briefly state what test and "
+                     "checks you completed; do not "
                      "return an incident report. ")
                     if repair else ""
                 ) + (
@@ -255,7 +267,7 @@ async def run_agent(event, read_source, source_paths, model_input, key, budget, 
                 ) + (f"\n{budget.config.system}" if budget.config.system else ""),
                 tools=tools,
                 model_settings=ModelSettings(
-                    max_tokens=1024 if model_input["provider"] == "compatible" else None,
+                    max_tokens=8192 if model_input["provider"] == "compatible" else None,
                     reasoning=reasoning,
                 ),
             )

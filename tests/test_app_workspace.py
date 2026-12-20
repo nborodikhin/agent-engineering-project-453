@@ -1,12 +1,14 @@
 import json
 import subprocess
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from incident_agent import app_workspace
 from incident_agent.app_workspace import (
     clean_environment,
     run_baseline_regression,
     safe_write,
+    verify_app,
 )
 from incident_agent.workflow import run_tool_operation
 
@@ -99,6 +101,83 @@ def test_baseline_run_restores_candidate_after_testing_original_source(tmp_path,
     assert result["failedOnBase"] is True
     assert source.read_text(encoding="utf-8") == "candidate fix"
     assert test_file.read_text(encoding="utf-8") == "test"
+
+
+def test_search_verification_uses_client_url_and_checks_controls(tmp_path, monkeypatch):
+    class Process:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    class Response:
+        status = 200
+
+        def __init__(self, value):
+            self.value = value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def read(self):
+            return json.dumps(self.value, ensure_ascii=False).encode()
+
+    class Listener:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def bind(self, _):
+            return None
+
+        def getsockname(self):
+            return ("127.0.0.1", 43210)
+
+    products = [{"id": 1, "name": "Книга об архитектуре", "price": 240000},
+                {"id": 2, "name": "Блокнот инженера", "price": 65000},
+                {"id": 3, "name": "Кружка разработчика", "price": 90000}]
+    urls = []
+
+    def open_url(request, timeout=2):
+        url = request if isinstance(request, str) else request.full_url
+        urls.append(url)
+        path = urlparse(url).path
+        if path == "/health":
+            return Response({"status": "ok"})
+        if path == "/api/products":
+            return Response({"products": products})
+        if path == "/api/search":
+            from urllib.parse import parse_qs
+            term = parse_qs(urlparse(url).query).get("query", [""])[0].casefold()
+            return Response({"products": [item for item in products if term in item["name"].casefold()]})
+        if path == "/api/cart":
+            return Response({"total": 240000, "lines": [{"productId": 1}]})
+        if path == "/api/orders":
+            body = json.loads(request.data)
+            total = 216000 if body.get("coupon") == "WELCOME" else 240000 * body["items"][0]["quantity"]
+            return Response({"id": 7, "total": total})
+        raise AssertionError(url)
+
+    monkeypatch.setattr(app_workspace.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(app_workspace.socket, "socket", lambda: Listener())
+    monkeypatch.setattr(app_workspace.urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(app_workspace, "_run", lambda argv, cwd, **kwargs:
+                        (0, "/api/search?query=" + quote(json.loads(kwargs["stdin_data"]))))
+    monkeypatch.setattr(app_workspace.os, "killpg", lambda *_: None)
+    result = verify_app(tmp_path, {}, "/api/search")
+
+    assert result["passed"] is True, result
+    assert result["controlsPassed"] is True
+    assert result["targetPassed"] is True
+    assert len([url for url in urls if "/api/search?" in url]) == 3
 
 
 def test_tools_operation_uses_isolated_copy_and_returns_new_test(tmp_path, monkeypatch):

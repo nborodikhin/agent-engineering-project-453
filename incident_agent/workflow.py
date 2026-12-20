@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import PureWindowsPath
 from time import monotonic
@@ -10,7 +11,9 @@ from incident_agent.app_workspace import (
     prepare_workspace,
     run_app_checks,
     run_baseline_regression,
+    verify_app,
 )
+from incident_agent.budget import InvestigationConfig
 from incident_agent.incidents import incident_key
 from incident_agent.investigation import (
     FileRequest,
@@ -141,7 +144,9 @@ def _run_repair_phase(workflow_input):
     event = workflow_input["event"]
     repository = workflow_input["repository"]
     key = incident_key(event)
-    if event.get("tags", {}).get("route") not in {"/api/search", "/api/cart", "/api/orders"}:
+    tags = event.get("tags")
+    route = tags.get("route") if isinstance(tags, dict) else None
+    if route not in {"/api/search", "/api/cart", "/api/orders"}:
         return {"stop": "UNSUPPORTED_ROUTE"}
     try:
         workspace, base_sha = prepare_workspace(repository, event, key)
@@ -161,18 +166,57 @@ def _run_repair_phase(workflow_input):
     except (OSError, subprocess.SubprocessError) as error:
         return {"incidentKey": key, "stop": "APPLICATION_SETUP_FAILED", "detail": str(error)[:2000]}
 
+    workflow_config = workflow_input.get("config")
+    raw_config = {field: value for field, value in workflow_config.items()
+                  if field != "maxRepairAttempts"} if isinstance(workflow_config, dict) else {}
+    try:
+        base_repair_config = InvestigationConfig.model_validate(raw_config).model_dump()
+    except ValidationError:
+        return {"incidentKey": key, "baseSha": base_sha, "stop": "INVALID_CONFIG",
+                "durationMs": round((monotonic() - started) * 1000)}
+    repair_instruction = base_repair_config.get("system")
     repair_input = {
         field: workflow_input[field] for field in ("repository", "event", "model", "config")
         if field in workflow_input
     }
+    repair_input["config"] = dict(base_repair_config)
     repair_input.update(workspacePath=str(workspace), existingPaths=existing_tests, appEnv=env)
     result = {"incidentKey": key, "baseSha": base_sha,
               "baselineChecks": baseline_checks["data"]}
     repair_attempts = []
-    for attempt in range(2):
+    max_attempts = workflow_config.get("maxRepairAttempts", 3) if isinstance(workflow_config, dict) else 3
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
+        max_attempts = 3
+    spent_turns = 0
+    spent_tools = 0
+    for attempt in range(max_attempts):
+        elapsed_ms = int((monotonic() - started) * 1000)
+        remaining_time = base_repair_config.get("timeoutMs", 600_000) - elapsed_ms
+        if remaining_time <= 0:
+            result.update(failureLog=[{"check": "agent", "result": {"stop": "TIME_BUDGET"}}],
+                          stop="TIME_BUDGET", durationMs=elapsed_ms)
+            return result
+        attempt_config = dict(base_repair_config)
+        attempt_config.update(
+            maxTurns=max(0, base_repair_config.get("maxTurns", 25) - spent_turns),
+            maxModelCalls=max(0, base_repair_config.get("maxModelCalls", 40) - spent_turns),
+            maxToolCalls=max(0, base_repair_config.get("maxToolCalls", 50) - spent_tools),
+            timeoutMs=remaining_time,
+        )
+        if repair_instruction:
+            attempt_config["system"] = repair_instruction
+        repair_input["config"] = attempt_config
         repair = investigate(repair_input)
         repair_attempts.append(repair)
+        spent_turns += repair.get("turns", 0) if type(repair.get("turns")) is int else 0
+        spent_tools += repair.get("calls", 0) if type(repair.get("calls")) is int else 0
         result.update(investigation=repair, repair=repair, repairAttempts=len(repair_attempts))
+        if repair.get("stop") != "COMPLETE":
+            result.update(failureLog=[{"check": "agent", "result": {
+                "stop": repair.get("stop"), "trace": repair.get("trace", [])[-8:],
+            }}], stop=repair.get("stop", "REPAIR_FAILED"),
+                          durationMs=round((monotonic() - started) * 1000))
+            return result
         changed = subprocess.check_output(
             ["git", "-C", str(workspace), "diff", "--name-only", "--", "src", "public", "tests"],
             timeout=10, text=True,
@@ -188,19 +232,39 @@ def _run_repair_phase(workflow_input):
             return result
         regression = run_baseline_regression(workspace, base_sha, test_paths, env)
         result.update(regression=regression, changedTests=test_paths)
-        if regression["failedOnBase"]:
-            result.update(stop="COMPLETE", durationMs=round((monotonic() - started) * 1000))
+        candidate_checks = run_app_checks(workspace, env)
+        result["checks"] = candidate_checks.get("data", candidate_checks)
+        verification = verify_app(workspace, env, route)
+        result["verification"] = verification
+        failures = []
+        if not regression["failedOnBase"]:
+            failures.append({"check": "regression", "result": regression})
+        if not result["checks"].get("passed"):
+            failures.append({"check": "candidate_checks", "result": result["checks"]})
+        if not verification.get("passed"):
+            failures.append({"check": "independent_scenarios", "result": verification})
+        if not failures:
+            result.update(stop="VERIFIED_LOCAL", durationMs=round((monotonic() - started) * 1000))
             return result
-        if attempt == 0 and regression["runtimeErrors"] == 0:
-            repair_input = dict(repair_input)
-            repair_input["config"] = dict(workflow_input.get("config", {}))
-            repair_input["config"]["system"] = (
-                "The new regression test executed on the original source and passed, so it does not "
-                "reproduce this defect. Read the test you created, revise it to exercise the actual "
-                "client URL produced by public/api.js through the server handler, and assert response "
-                "contents. Do not hardcode a corrected URL or change application behavior. Run checks."
+        result["failureLog"] = failures
+        if attempt + 1 < max_attempts:
+            feedback = (
+                "The workflow rejected your candidate. Use these exact tool results to decide what to "
+                "change, write changes only through write_file, and rerun run_checks and verify_app. "
+                "The baseline regression must still fail on the original source. Failure log: "
+                + json.dumps(failures, ensure_ascii=False)[:12000]
             )
-    result.update(stop="REGRESSION_NOT_REPRODUCED", durationMs=round((monotonic() - started) * 1000))
+            repair_instruction = "\n".join(filter(None, (base_repair_config.get("system"), feedback)))
+    last = result.get("failureLog", [])
+    if any(item["check"] == "agent" for item in last):
+        stop = result.get("repair", {}).get("stop", "REPAIR_FAILED")
+    elif any(item["check"] == "regression" for item in last):
+        stop = "REGRESSION_NOT_REPRODUCED"
+    elif any(item["check"] == "candidate_checks" for item in last):
+        stop = "CHECKS_FAILED"
+    else:
+        stop = "VERIFICATION_FAILED"
+    result.update(stop=stop, durationMs=round((monotonic() - started) * 1000))
     return result
 
 
