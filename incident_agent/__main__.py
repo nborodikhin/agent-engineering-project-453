@@ -6,7 +6,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from incident_agent.incidents import ingest_events
-from incident_agent.workflow import investigate, publish_issue, run_workflow
+from incident_agent.workflow import (
+    investigate,
+    publish_issue,
+    run_tool_operation,
+    run_workflow,
+)
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
 
@@ -78,7 +83,7 @@ def check_operation(request):
     if operation == "ingest":
         return ingest_events(request)
     if operation == "tools":
-        return {"error": "NOT_IMPLEMENTED"}
+        return run_tool_operation(request)
     return {"error": "UNKNOWN_OPERATION"}
 
 

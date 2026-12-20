@@ -61,7 +61,7 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
         value for name in ("GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "MODEL_API_KEY")
         if (value := os.environ.get(name))
     ]
-    investigation = result.get("investigation", {})
+    investigation = result.get("investigation", result.get("repair", {}))
     previous = matching_state(path, identity)
     trace = []
     for call in investigation.get("trace", []):
@@ -85,6 +85,8 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
         **{field: investigation[field] for field in ("calls", "turns", "inputTokens", "outputTokens", "costUsd")
            if field in investigation},
         **{field: result[field] for field in ("mode", "baseSha", "durationMs") if field in result},
+        **{field: result[field] for field in ("baselineChecks", "regression", "changedTests", "workspacePath")
+           if field in result},
     }
     report = investigation.get("report")
     if not isinstance(report, dict):

@@ -8,6 +8,21 @@ RUN apt-get update \
 RUN npm install --global --no-audit --no-fund pnpm@12.11.2 \
     && npm cache clean --force
 
+ARG INCIDENT_LAB_REPOSITORY=https://github.com/hexlet-components/incident-lab.git
+ARG INCIDENT_LAB_REF=main
+ENV APP_PNPM_STORE=/opt/incident-pnpm-store \
+    APP_PNPM_CACHE=/opt/incident-pnpm-cache
+RUN mkdir -p /build/incident-lab \
+    && git -C /build/incident-lab init -q \
+    && git -C /build/incident-lab remote add origin "$INCIDENT_LAB_REPOSITORY" \
+    && git -C /build/incident-lab fetch --quiet --depth 1 origin "$INCIDENT_LAB_REF" \
+    && git -C /build/incident-lab checkout --quiet --detach FETCH_HEAD \
+    && cd /build/incident-lab \
+    && mkdir -p "$APP_PNPM_CACHE" \
+    && XDG_CACHE_HOME="$APP_PNPM_CACHE" pnpm install --frozen-lockfile --ignore-scripts \
+        --store-dir "$APP_PNPM_STORE" \
+    && rm -rf /build/incident-lab
+
 ENV UV_PYTHON=3.13 \
     UV_LINK_MODE=copy \
     HOST=0.0.0.0 \

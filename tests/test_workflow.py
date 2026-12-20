@@ -11,6 +11,7 @@ from incident_agent.workflow import run_workflow
 def workflow_input():
     release = "9f4aee76b44621dcd719de06d8401055bbedfddf"
     return {
+        "phase": "ci",
         "event": {
             "event_id": "incident-1",
             "release": release,
