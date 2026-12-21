@@ -183,7 +183,7 @@ def run_app_checks(workspace, env, timeout=DEFAULT_TIMEOUT):
     return {"ok": True, "data": {"passed": code == 0, "output": "\n".join(outputs)[-MAX_OUTPUT:]}}
 
 
-def verify_app(workspace, env, route, timeout=DEFAULT_TIMEOUT):
+def verify_app(workspace, env, route, timeout=DEFAULT_TIMEOUT, release="candidate"):
     """Run fixed control and route-specific requests against a fresh app process."""
     if route not in {"/api/search", "/api/cart", "/api/orders"}:
         return {"passed": False, "targetPassed": False, "controlsPassed": False,
@@ -196,7 +196,7 @@ def verify_app(workspace, env, route, timeout=DEFAULT_TIMEOUT):
         port = listener.getsockname()[1]
     run_id = "incident-independent-check"
     process_env = {**env, "HOST": "127.0.0.1", "PORT": str(port), "DATA_DIR": str(data_dir),
-                   "RELEASE": "candidate", "RUN_ID": run_id}
+                   "RELEASE": release, "RUN_ID": run_id}
     process = subprocess.Popen(["node", "src/server.ts"], cwd=workspace, env=process_env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, start_new_session=True)
@@ -305,7 +305,8 @@ def verify_app(workspace, env, route, timeout=DEFAULT_TIMEOUT):
     target_passed = len(targets) == 3 and all(item["passed"] for item in targets)
     return {"passed": controls_passed and target_passed, "targetPassed": target_passed,
             "controlsPassed": controls_passed, "errors": sum(not x["passed"] for x in targets),
-            "successes": sum(x["passed"] for x in targets), "checks": checks}
+            "successes": sum(x["passed"] for x in targets), "checks": checks,
+            "release": release, "runId": run_id}
 
 
 def run_baseline_regression(workspace, base_sha, test_paths, env, timeout=DEFAULT_TIMEOUT):

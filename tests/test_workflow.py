@@ -30,7 +30,7 @@ def workflow_input():
 
 
 def test_accepts_event_with_repository_url_and_revision(workflow_input):
-    assert run_workflow(workflow_input) == {"error": "NOT_IMPLEMENTED"}
+    assert run_workflow(workflow_input) == {"stop": "STATE_PR_REQUIRED"}
 
 
 @pytest.mark.parametrize("include_ref", [False, True])
@@ -40,7 +40,7 @@ def test_accepts_an_inline_repository_without_a_url(workflow_input, include_ref)
         repository["ref"] = workflow_input["event"]["release"]
     workflow_input["repository"] = repository
 
-    assert run_workflow(workflow_input) == {"error": "NOT_IMPLEMENTED"}
+    assert run_workflow(workflow_input) == {"stop": "STATE_PR_REQUIRED"}
 
 
 def test_rejects_mismatched_inline_revision(workflow_input):

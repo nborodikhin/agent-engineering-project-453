@@ -1,5 +1,6 @@
 import os
 import re
+import subprocess
 from urllib.parse import quote, urlsplit
 
 import httpx2
@@ -9,6 +10,17 @@ from incident_agent.reports import Report, validate_report
 GITHUB_API = "https://api.github.com"
 REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 COMMIT_SHA = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+
+
+def github_token():
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        return token
+    try:
+        return subprocess.check_output(["gh", "auth", "token", "--hostname", "github.com"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=10).strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def issue_body(report: Report, evidence: dict, repository: str, marker: str) -> str:
@@ -139,7 +151,7 @@ def publish_issue(publication_input):
             return {"error": "INVALID_GITHUB_API_BASE"}
     else:
         base_url = GITHUB_API
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        token = github_token()
         if not token:
             return {"error": "GITHUB_TOKEN_REQUIRED"}
         headers["Authorization"] = f"Bearer {token}"

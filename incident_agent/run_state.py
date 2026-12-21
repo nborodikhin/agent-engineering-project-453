@@ -85,6 +85,9 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
         **{field: investigation[field] for field in ("calls", "turns", "inputTokens", "outputTokens", "costUsd")
            if field in investigation},
         **{field: result[field] for field in ("mode", "baseSha", "durationMs") if field in result},
+        **{field: result.get(field, previous.get(field)) for field in
+           ("localCommitSha", "commitSha", "treeSha", "ciStatus", "ciUrl")
+           if field in result or field in previous},
         **{field: result[field] for field in ("baselineChecks", "regression", "checks", "verification",
                                                "failureLog", "changedTests", "workspacePath")
            if field in result},
@@ -109,14 +112,14 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
         issue_link = safe_link(previous_links.get("issue"), ("number",), ("url",))
     pull_request = result.get("pullRequest", previous.get("pullRequest"))
     if pull_request is None and isinstance(publication, dict):
-        pull_request = publication.get("pullRequest")
+        pull_request = publication.get("pullRequest", publication)
     pull_request_link = safe_link(
         pull_request,
         ("pullRequestNumber", "prNumber", "number"),
         ("pullRequestUrl", "prUrl", "url"),
     ) or safe_link(previous_links.get("pullRequest"), ("number",), ("url",))
     state["links"] = redact({"issue": issue_link, "pullRequest": pull_request_link}, tokens)
-    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(redact(state, tokens), ensure_ascii=False, indent=2) + "\n"
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None

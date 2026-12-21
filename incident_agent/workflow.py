@@ -1,7 +1,7 @@
 import json
 import subprocess
 from pathlib import PureWindowsPath
-from time import monotonic
+from time import monotonic, sleep
 
 from pydantic import ValidationError
 
@@ -14,6 +14,7 @@ from incident_agent.app_workspace import (
     verify_app,
 )
 from incident_agent.budget import InvestigationConfig
+from incident_agent.ci import check_ci
 from incident_agent.incidents import incident_key
 from incident_agent.investigation import (
     FileRequest,
@@ -23,7 +24,9 @@ from incident_agent.investigation import (
     read_file,
 )
 from incident_agent.publication import publish_issue
+from incident_agent.pull_request import publish_pull_request
 from incident_agent.run_state import (
+    matching_state,
     save_state,
     state_identity,
     state_matches,
@@ -79,7 +82,32 @@ def run_workflow(workflow_input):
         return run_repair_phase(workflow_input)
     if phase != "ci":
         return {"error": "INVALID_PHASE"}
-    return {"error": "NOT_IMPLEMENTED"}
+    return run_ci_phase(workflow_input)
+
+
+def run_ci_phase(workflow_input):
+    key = incident_key(workflow_input["event"])
+    value = workflow_input.get("statePath")
+    if not isinstance(value, str) or not value.strip():
+        return {"stop": "STATE_PR_REQUIRED"}
+    try:
+        path = state_path(value)
+        identity = state_identity(workflow_input, key)
+        if not state_matches(path, identity):
+            return {"stop": "STATE_INPUT_MISMATCH"}
+        previous = matching_state(path, identity)
+        commit = previous.get("commitSha")
+        links = previous.get("links")
+        if (not isinstance(commit, str) or not commit or not isinstance(links, dict)
+                or not isinstance(links.get("pullRequest"), dict)
+                or not links["pullRequest"].get("url")):
+            return {"stop": "STATE_PR_REQUIRED"}
+        result = {"incidentKey": key, "commitSha": commit,
+                  **check_ci(workflow_input.get("github"), commit)}
+        save_state(path, identity, result, stage="ci", dry_run=False)
+        return result
+    except (OSError, ValueError, RuntimeError):
+        return {"stop": "STATE_READ_FAILED"}
 
 
 def run_investigation_phase(workflow_input):
@@ -122,6 +150,16 @@ def run_investigation_phase(workflow_input):
 
 
 def run_repair_phase(workflow_input):
+    key = incident_key(workflow_input["event"])
+    if "statePath" in workflow_input:
+        try:
+            value = workflow_input["statePath"]
+            if not isinstance(value, str) or not value.strip():
+                return {"stop": "INVALID_STATE_PATH"}
+            if not state_matches(state_path(value), state_identity(workflow_input, key)):
+                return {"stop": "STATE_INPUT_MISMATCH"}
+        except (ValueError, OSError, RuntimeError):
+            return {"stop": "STATE_READ_FAILED"}
     result = _run_repair_phase(workflow_input)
     if "statePath" not in workflow_input:
         return result
@@ -130,7 +168,7 @@ def run_repair_phase(workflow_input):
         if not isinstance(value, str) or not value.strip():
             return {**result, "stop": "INVALID_STATE_PATH"}
         path = state_path(value)
-        identity = state_identity(workflow_input, result.get("incidentKey", ""))
+        identity = state_identity(workflow_input, key)
         if not state_matches(path, identity):
             return {**result, "stop": "STATE_INPUT_MISMATCH"}
         save_state(path, identity, result, stage="repair", dry_run=bool(workflow_input.get("dryRun")))
@@ -174,6 +212,13 @@ def _run_repair_phase(workflow_input):
     except ValidationError:
         return {"incidentKey": key, "baseSha": base_sha, "stop": "INVALID_CONFIG",
                 "durationMs": round((monotonic() - started) * 1000)}
+    preliminary = None
+    if workflow_input.get("github"):
+        investigation_input = {**workflow_input, "config": dict(raw_config)}
+        preliminary = investigate_and_publish(investigation_input, key)
+        acceptable = {"DRY_RUN"} if workflow_input.get("dryRun") else {"ISSUE_OPENED"}
+        if preliminary.get("stop") not in acceptable:
+            return {**preliminary, "baseSha": base_sha, "baselineChecks": baseline_checks["data"]}
     repair_instruction = base_repair_config.get("system")
     repair_input = {
         field: workflow_input[field] for field in ("repository", "event", "model", "config")
@@ -183,6 +228,10 @@ def _run_repair_phase(workflow_input):
     repair_input.update(workspacePath=str(workspace), existingPaths=existing_tests, appEnv=env)
     result = {"incidentKey": key, "baseSha": base_sha,
               "baselineChecks": baseline_checks["data"]}
+    if preliminary is not None:
+        result.update(investigation=preliminary.get("investigation", {}))
+        if "publication" in preliminary:
+            result["publication"] = preliminary["publication"]
     repair_attempts = []
     max_attempts = workflow_config.get("maxRepairAttempts", 3) if isinstance(workflow_config, dict) else 3
     if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
@@ -210,7 +259,9 @@ def _run_repair_phase(workflow_input):
         repair_attempts.append(repair)
         spent_turns += repair.get("turns", 0) if type(repair.get("turns")) is int else 0
         spent_tools += repair.get("calls", 0) if type(repair.get("calls")) is int else 0
-        result.update(investigation=repair, repair=repair, repairAttempts=len(repair_attempts))
+        result.update(repair=repair, repairAttempts=len(repair_attempts))
+        if preliminary is None:
+            result["investigation"] = repair
         if repair.get("stop") != "COMPLETE":
             result.update(failureLog=[{"check": "agent", "result": {
                 "stop": repair.get("stop"), "trace": repair.get("trace", [])[-8:],
@@ -245,6 +296,8 @@ def _run_repair_phase(workflow_input):
             failures.append({"check": "independent_scenarios", "result": verification})
         if not failures:
             result.update(stop="VERIFIED_LOCAL", durationMs=round((monotonic() - started) * 1000))
+            if workflow_input.get("github") or workflow_input.get("dryRun"):
+                result = complete_verified_repair(workflow_input, result, workspace, base_sha, env, route)
             return result
         result["failureLog"] = failures
         if attempt + 1 < max_attempts:
@@ -266,6 +319,62 @@ def _run_repair_phase(workflow_input):
         stop = "VERIFICATION_FAILED"
     result.update(stop=stop, durationMs=round((monotonic() - started) * 1000))
     return result
+
+
+def complete_verified_repair(workflow_input, result, workspace, base_sha, env, route):
+    """Commit and reverify the candidate before publishing its exact tree."""
+    try:
+        git = lambda *args: subprocess.check_output(
+            ["git", "-C", str(workspace), *args], text=True, stderr=subprocess.STDOUT, timeout=30,
+        ).strip()
+        git("add", "--", "src", "public", "tests")
+        git("-c", "user.name=Incident Agent", "-c", "user.email=agent@invalid", "commit", "-m", "Repair incident")
+        local_sha = git("rev-parse", "HEAD")
+        tree_sha = git("rev-parse", "HEAD^{tree}")
+        verification = verify_app(workspace, env, route, release=local_sha)
+        result.update(localCommitSha=local_sha, treeSha=tree_sha, verification=verification)
+        if not verification.get("passed"):
+            return {**result, "stop": "VERIFICATION_FAILED"}
+        if workflow_input.get("dryRun"):
+            return {**result, "stop": "DRY_RUN"}
+        issue = result.get("publication")
+        if not isinstance(issue, dict):
+            return {**result, "stop": "ISSUE_REQUIRED"}
+        changes = subprocess.check_output(
+            ["git", "-C", str(workspace), "diff", "--name-only", "-z", base_sha, local_sha], timeout=30,
+        ).decode().split("\0")
+        files = {}
+        for name in filter(None, changes):
+            path = workspace / name
+            files[name] = path.read_text(encoding="utf-8") if path.is_file() else None
+        result["changedFiles"] = files
+        report = result["investigation"]["report"]
+        published = publish_pull_request(workflow_input["github"], key=result["incidentKey"], base_sha=base_sha,
+                                         tree_sha=tree_sha, files=files, issue=issue, report=report,
+                                         repair_summary=result.get("repair", {}).get("summary"))
+        if "error" in published:
+            return {**result, "stop": published["error"]}
+        result.update(publication=published, commitSha=published["commitSha"])
+        if workflow_input.get("statePath"):
+            try:
+                save_state(state_path(workflow_input["statePath"]),
+                           state_identity(workflow_input, result["incidentKey"]),
+                           {**result, "stop": "CI_PENDING", "ciStatus": "pending"}, stage="repair")
+            except (OSError, ValueError, RuntimeError):
+                return {**result, "stop": "STATE_WRITE_FAILED"}
+        timeout_ms = workflow_input["github"].get("ciTimeoutMs", 300_000)
+        if type(timeout_ms) is not int or timeout_ms < 0:
+            timeout_ms = 300_000
+        deadline = monotonic() + timeout_ms / 1000
+        ci = check_ci(workflow_input["github"], published["commitSha"])
+        while ci.get("stop") == "CI_PENDING" and monotonic() < deadline:
+            sleep(min(5, max(0, deadline - monotonic())))
+            ci = check_ci(workflow_input["github"], published["commitSha"])
+        result.update(ci)
+        result["publication"].update({field: ci.get(field) for field in ("ciStatus", "ciUrl")})
+        return result
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        return {**result, "stop": "LOCAL_COMMIT_FAILED", "detail": str(error)[:2000]}
 
 
 def run_tool_operation(request):

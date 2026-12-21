@@ -53,6 +53,26 @@ uv run --no-sync python -m incident_agent run run-input.json
 
 Чтобы создать issue, задайте `github.repository` в формате `OWNER/REPO` и передайте `GITHUB_TOKEN` с правом записи в Issues через окружение. Повторный запуск использует issue с тем же ключом инцидента. Для проверки без записи задайте `dryRun: true`. Для подставного GitHub укажите его адрес в `github.apiBase`, и токен не будет передан этому серверу.
 
+### Полный workflow и повторная проверка CI
+
+Для исправления задайте в `run-input.json` настоящие `event`, `repository`, `model`, `github.repository`, `phase: "repair"` и `statePath`. Для GitHub можно использовать `GITHUB_TOKEN` или существующую авторизацию `gh auth login`. Для совместимого API переменные `MODEL_BASE_URL` и `MODEL_API_KEY` задают адрес и ключ; адрес должен совпадать с `model.baseUrl`. Не записывайте ключи в JSON. Команды приложения требуют Node 26 и pnpm из `packageManager`; зависимости доступны в Docker-образе проекта.
+
+```bash
+uv run --no-sync python -m incident_agent run run-input.json
+```
+
+Для повторного получения CI измените в том же входном файле только `phase` на `ci`, сохранив `statePath`, событие и репозитории, затем повторите команду. Модель при этом не вызывается. `CI_PENDING` означает, что проверки ещё выполняются или недоступны; ссылки сохраняются в файле состояния. `CI_FAILED` сохраняет ссылку на неуспешную проверку.
+
+Чтобы запустить стенд и получить события, в отдельной копии incident-lab выполните:
+
+```bash
+make up
+make traffic
+make events
+```
+
+Подставной GitHub для локальной проверки можно запустить командой `npx @hexlet/agent-engineering-incident-agent-server start --repo ../incident-lab` и передать его адрес в `github.apiBase`. Собственные проверки проекта запускаются командами `make test` и `make lint`.
+
 Поля `config.maxTurns`, `config.maxModelCalls`, `config.maxToolCalls`, `config.timeoutMs` и `config.outputBytes` задают общие лимиты исправления. `config.maxRepairAttempts` ограничивает число циклов до пяти (по умолчанию три). При заданном `statePath` агент сохраняет статус, отчёт, журнал и ссылки в JSON. При `dryRun: true` workflow сохраняет локальный отчёт без записи в GitHub; уже сохранённые внешние ссылки остаются в файле состояния.
 
 Для тестов задайте `model.provider=scripted` и массив `model.replies`. Ответ с `calls` запускает настоящие инструменты через SDK Runner, а ответ с `report` проходит обычную проверку отчёта. Результат такого прогона содержит `mode=mock`. Вызовы LM Studio или OpenAI дают `mode=live`.
