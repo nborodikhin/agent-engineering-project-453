@@ -77,7 +77,8 @@ def check_operation(request):
         return run_workflow(request["input"])
 
     if operation == "investigate":
-        return investigate({key: value for key, value in request.items() if key != "operation"})
+        return investigate({key: request[key] for key in ("event", "repository", "model", "config")
+                            if key in request})
     if operation == "publish_issue":
         return publish_issue({key: value for key, value in request.items() if key != "operation"})
     if operation == "ingest":

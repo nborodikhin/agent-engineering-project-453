@@ -174,3 +174,78 @@ def test_does_not_publish_without_an_accepted_report(
         "stop": expected_stop,
         "investigation": investigation,
     }
+
+
+def test_scripted_model_continues_from_investigation_into_repair(tmp_path, monkeypatch):
+    from incident_agent import app_workspace
+
+    monkeypatch.setattr(app_workspace, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(workflow, "ensure_dependencies", lambda _: {})
+    monkeypatch.setattr(workflow, "run_app_checks", lambda *_: {"data": {"passed": True}})
+    monkeypatch.setattr(workflow, "run_baseline_regression", lambda *_: {
+        "failedOnBase": True, "failedTests": 1, "runtimeErrors": 0, "output": "assertion",
+    })
+    def verify(_workspace, _env, _route, **kwargs):
+        if kwargs.get("release"):
+            return {"passed": False, "controlsPassed": True, "targetPassed": False}
+        return {"passed": True}
+
+    monkeypatch.setattr(workflow, "verify_app", verify)
+    monkeypatch.setattr(workflow, "publish_issue", lambda _: {
+        "issueNumber": 1, "issueUrl": "https://example.test/issues/1",
+    })
+    monkeypatch.setattr(workflow, "complete_verified_repair", lambda _, result, *args: result)
+    event = {
+        "event_id": "e1", "release": "release", "tags": {"route": "/api/search"},
+        "exception": {"values": [{"type": "Error", "stacktrace": {"frames": [
+            {"filename": "src/search.ts", "function": "search", "in_app": True},
+        ]}}]},
+    }
+    report = {"incidentKey": incident_key(event), "title": "Search", "facts": [
+        {"claim": "Search failed", "refs": ["event:e1"]},
+    ], "hypotheses": [], "questions": [], "action": "Repair search"}
+    invalid = {**report, "facts": [{"claim": "Unknown", "refs": ["source:unknown"]}]}
+    call = lambda name, args: {"id": name, "name": name, "arguments": args}
+    input_data = {
+        "event": event, "repository": {"files": {"src/search.ts": "export {};\n"}},
+        "github": {"repository": "example/app"},
+        "config": {"timeoutMs": 5000},
+        "model": {"provider": "scripted", "replies": [
+            {"calls": [call("read_event", {}), call("read_file", {"path": "src/search.ts"})]},
+            {"report": invalid}, {"report": report},
+            {"calls": [call("write_file", {"path": "tests/new.test.ts", "content": "test"})]},
+            {"report": report},
+        ]},
+    }
+    result = run_workflow(input_data)
+    assert result["stop"] == "VERIFIED_LOCAL"
+    assert result["mode"] == "mock"
+    assert result["investigation"]["validationErrors"] == ["UNKNOWN_EVIDENCE"]
+    assert [item["name"] for item in result["repair"]["trace"]] == ["write_file"]
+    assert result["changedTests"] == ["tests/new.test.ts"]
+
+
+def test_ci_phase_restores_publication_and_preserves_investigation_trace(tmp_path, monkeypatch, workflow_input):
+    import json
+
+    from incident_agent.run_state import save_state, state_identity
+
+    monkeypatch.chdir(tmp_path)
+    workflow_input.update(phase="ci", statePath="state.json", github={"repository": "example/app"})
+    event = workflow_input["event"]
+    key = incident_key(event)
+    result = {
+        "incidentKey": key, "baseSha": "a" * 40, "commitSha": "b" * 40, "treeSha": "c" * 40,
+        "investigation": {"trace": [{"name": "read_event", "args": {}, "result": {"ok": True}}]},
+        "publication": {"issueNumber": 1, "issueUrl": "https://example.test/issues/1",
+                        "prNumber": 2, "prUrl": "https://example.test/pull/2"},
+    }
+    path = tmp_path / "state.json"
+    save_state(path, state_identity(workflow_input, key), result, stage="repair")
+    monkeypatch.setattr(workflow, "check_ci", lambda *_: {"stop": "PR_OPENED", "ciStatus": "success"})
+    actual = run_workflow(workflow_input)
+    saved = json.loads(path.read_text())
+    assert actual["publication"]["prUrl"] == "https://example.test/pull/2"
+    assert actual["commitSha"] == "b" * 40
+    assert saved["trace"][0]["name"] == "read_event"
+    assert saved["baseSha"] == "a" * 40

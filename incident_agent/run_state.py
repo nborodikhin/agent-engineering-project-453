@@ -74,6 +74,8 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
                 "evidenceIds": [item["id"] for item in outcome.get("evidence", ())],
             },
         })
+    if not investigation and isinstance(previous.get("trace"), list):
+        trace = previous["trace"]
 
     state = {
         **identity,
@@ -84,13 +86,14 @@ def save_state(path: Path, identity: dict, result: dict, *, stage="investigate",
         "trace": redact(trace, tokens),
         **{field: investigation[field] for field in ("calls", "turns", "inputTokens", "outputTokens", "costUsd")
            if field in investigation},
-        **{field: result[field] for field in ("mode", "baseSha", "durationMs") if field in result},
+        **{field: result.get(field, previous.get(field)) for field in ("mode", "baseSha", "durationMs")
+           if field in result or field in previous},
         **{field: result.get(field, previous.get(field)) for field in
            ("localCommitSha", "commitSha", "treeSha", "ciStatus", "ciUrl")
            if field in result or field in previous},
-        **{field: result[field] for field in ("baselineChecks", "regression", "checks", "verification",
-                                               "failureLog", "changedTests", "workspacePath")
-           if field in result},
+        **{field: result.get(field, previous.get(field)) for field in
+           ("baseline", "baselineChecks", "regression", "checks", "verification", "failureLog", "changedTests", "workspacePath")
+           if field in result or field in previous},
     }
     report = investigation.get("report")
     if not isinstance(report, dict):

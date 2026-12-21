@@ -209,3 +209,40 @@ def test_tools_operation_uses_isolated_copy_and_returns_new_test(tmp_path, monke
     assert result["results"][3]["error"] == "PATH_DENIED"
     assert result["changedFiles"] == {"tests/regression.test.ts": "test('regression', () => {});\n"}
     assert len(result["baseSha"]) == 40
+
+
+def test_tools_operation_exposes_verification_evidence(tmp_path, monkeypatch):
+    from incident_agent import workflow
+
+    monkeypatch.setattr(app_workspace, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(workflow, "ensure_dependencies", lambda _: {})
+    expected = {"passed": True, "runId": "run-123", "checks": []}
+    monkeypatch.setattr(workflow, "verify_app", lambda *_: expected)
+    event = {
+        "event_id": "e1", "release": "source-sha", "tags": {"route": "/api/search"},
+        "exception": {"values": [{"type": "Error", "stacktrace": {"frames": [
+            {"filename": "src/search.ts", "function": "search", "in_app": True},
+        ]}}]},
+    }
+    result = run_tool_operation({"event": event, "repository": {"files": {"src/search.ts": "export {};\n"}},
+                                 "calls": [{"id": "verify", "name": "verify_app", "arguments": {}}]})
+    assert result["results"] == [{"id": "verify", "ok": True, "data": expected,
+                                  "evidence": [{"id": "verification:run-123", "kind": "verification",
+                                                "value": expected}]}]
+
+
+def test_inline_workspace_repeat_returns_to_original_baseline(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_workspace, "PROJECT_ROOT", tmp_path)
+    repository = {"files": {"src/app.ts": "export const value = 1;\n"}}
+    event = {"release": "source-release"}
+    workspace, base_sha = app_workspace.prepare_workspace(repository, event, "incident")
+    source = workspace / "src/app.ts"
+    source.write_text("export const value = 2;\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(workspace), "add", "src/app.ts"], check=True)
+    subprocess.run(["git", "-C", str(workspace), "-c", "user.name=Test", "-c",
+                    "user.email=test@invalid", "commit", "-qm", "candidate"], check=True)
+
+    repeated, repeated_sha = app_workspace.prepare_workspace(repository, event, "incident")
+    assert repeated == workspace
+    assert repeated_sha == base_sha
+    assert source.read_text(encoding="utf-8") == repository["files"]["src/app.ts"]

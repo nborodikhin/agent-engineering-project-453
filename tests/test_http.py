@@ -62,3 +62,17 @@ def test_check_rejects_invalid_requests(connection, body, headers, status, error
     with connection.getresponse() as response:
         assert response.status == status
         assert json.load(response) == {"error": error}
+
+
+def test_investigation_does_not_accept_internal_workspace_or_evidence(monkeypatch):
+    captured = {}
+
+    def investigate(data):
+        captured.update(data)
+        return {"stop": "COMPLETE"}
+
+    monkeypatch.setattr(entrypoint, "investigate", investigate)
+    request = {"operation": "investigate", "event": {}, "repository": {}, "model": {},
+               "workspacePath": "/outside", "existingPaths": [], "_inheritedEvidence": [{"id": "fake"}]}
+    assert entrypoint.check_operation(request) == {"stop": "COMPLETE"}
+    assert captured == {"event": {}, "repository": {}, "model": {}}

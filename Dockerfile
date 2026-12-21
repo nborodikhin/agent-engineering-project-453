@@ -10,17 +10,25 @@ RUN npm install --global --no-audit --no-fund pnpm@12.11.2 \
 
 ARG INCIDENT_LAB_REPOSITORY=https://github.com/hexlet-components/incident-lab.git
 ARG INCIDENT_LAB_REF=main
+ARG INCIDENT_LAB_FIXTURE_REPOSITORY=https://github.com/hexlet-components/incident-lab.git
+ARG INCIDENT_LAB_FIXTURE_REF=9f4aee76b44621dcd719de06d8401055bbedfddf
 ENV APP_PNPM_STORE=/opt/incident-pnpm-store \
     APP_PNPM_CACHE=/opt/incident-pnpm-cache
 RUN mkdir -p /build/incident-lab \
     && git -C /build/incident-lab init -q \
     && git -C /build/incident-lab remote add origin "$INCIDENT_LAB_REPOSITORY" \
-    && git -C /build/incident-lab fetch --quiet --depth 1 origin "$INCIDENT_LAB_REF" \
-    && git -C /build/incident-lab checkout --quiet --detach FETCH_HEAD \
+    && git -C /build/incident-lab remote add fixture "$INCIDENT_LAB_FIXTURE_REPOSITORY" \
     && cd /build/incident-lab \
     && mkdir -p "$APP_PNPM_CACHE" \
-    && XDG_CACHE_HOME="$APP_PNPM_CACHE" pnpm install --frozen-lockfile --ignore-scripts \
-        --store-dir "$APP_PNPM_STORE" \
+    && for remote in origin fixture; do \
+        if [ "$remote" = origin ]; then ref="$INCIDENT_LAB_REF"; else ref="$INCIDENT_LAB_FIXTURE_REF"; fi \
+        && if [ -z "$ref" ]; then continue; fi \
+        && git fetch --quiet --depth 1 "$remote" "$ref" \
+        && git checkout --quiet --detach FETCH_HEAD \
+        && rm -rf node_modules \
+        && XDG_CACHE_HOME="$APP_PNPM_CACHE" pnpm install --frozen-lockfile --ignore-scripts \
+            --store-dir "$APP_PNPM_STORE" || exit 1; \
+    done \
     && rm -rf /build/incident-lab
 
 ENV UV_PYTHON=3.13 \

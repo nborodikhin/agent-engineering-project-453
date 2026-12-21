@@ -12,7 +12,8 @@ from incident_agent.publication import (
 )
 
 
-def publish_pull_request(github, *, key, base_sha, tree_sha, files, issue, report, repair_summary=None):
+def publish_pull_request(github, *, key, base_sha, tree_sha, files, issue, report, repair_summary=None,
+                         source_sha=None):
     repository = github.get("repository") if isinstance(github, dict) else None
     if (not isinstance(repository, str) or not REPOSITORY_NAME.fullmatch(repository)
             or repository.casefold() == "hexlet-components/incident-lab"
@@ -20,6 +21,8 @@ def publish_pull_request(github, *, key, base_sha, tree_sha, files, issue, repor
         return {"error": "GITHUB_TARGET_DENIED"}
     if not all(isinstance(sha, str) and COMMIT_SHA.fullmatch(sha) for sha in (base_sha, tree_sha)):
         return {"error": "INVALID_COMMIT"}
+    if not isinstance(source_sha, str) or not COMMIT_SHA.fullmatch(source_sha):
+        source_sha = None
     if not isinstance(issue, dict) or type(issue.get("issueNumber")) is not int:
         return {"error": "ISSUE_REQUIRED"}
     api = github.get("apiBase", GITHUB_API)
@@ -71,7 +74,15 @@ def publish_pull_request(github, *, key, base_sha, tree_sha, files, issue, repor
                 ref_response.raise_for_status()
                 parent = ref_response.json()["object"]["sha"]
                 existing_branch = True
-            parent_commit = request(client, "GET", f"/git/commits/{parent}")
+            try:
+                parent_commit = request(client, "GET", f"/git/commits/{parent}")
+            except httpx2.HTTPStatusError as error:
+                if existing_branch or source_sha is None or error.response.status_code != 404:
+                    raise
+                parent = source_sha
+                parent_commit = request(client, "GET", f"/git/commits/{parent}")
+            if not existing_branch:
+                parent = parent_commit.get("sha", parent)
             parent_tree = parent_commit["tree"]["sha"]
             if parent_tree == tree_sha:
                 commit_sha = parent
@@ -80,7 +91,12 @@ def publish_pull_request(github, *, key, base_sha, tree_sha, files, issue, repor
                            if content is not None else {"path": path, "mode": "100644", "type": "blob", "sha": None}
                            for path, content in files.items()]
                 # Build on the original tree so an updated branch has exactly the verified tree.
-                base_tree = request(client, "GET", f"/git/commits/{base_sha}")["tree"]["sha"]
+                try:
+                    base_tree = request(client, "GET", f"/git/commits/{base_sha}")["tree"]["sha"]
+                except httpx2.HTTPStatusError as error:
+                    if source_sha is None or error.response.status_code != 404:
+                        raise
+                    base_tree = request(client, "GET", f"/git/commits/{source_sha}")["tree"]["sha"]
                 remote_tree = request(client, "POST", "/git/trees", json={"base_tree": base_tree, "tree": entries})["sha"]
                 if remote_tree != tree_sha:
                     return {"error": "TREE_MISMATCH"}

@@ -98,7 +98,7 @@ def prepare_workspace(repository, event, key):
     if workspace.exists():
         revision = event["release"]
         if "files" in repository:
-            _, revision_output = _run(["git", "rev-parse", "HEAD"], workspace)
+            _, revision_output = _run(["git", "rev-list", "--max-parents=0", "HEAD"], workspace)
             revision = revision_output.strip()
         _run(["git", "reset", "--hard", revision], workspace)
         _run(["git", "clean", "-fdx"], workspace)
